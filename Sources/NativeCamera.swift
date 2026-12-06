@@ -40,7 +40,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   // faixa de áudio e o vídeo segue (melhor uma tomada sem som do que nenhuma)
   func endAudio() {
     guard !audioDone, let a = audio, start != nil, writer.status == .writing else { return }
-    audioDone = true
+    audioDone = true; pendingAudio.removeAll()
     _ = CowboyObjC.catching { a.markAsFinished() }
   }
   static func make(video videoSettings: [String: Any], audio audioSettings: [String: Any]?, transform: CGAffineTransform, file: URL?) throws -> SegmentWriter {
@@ -93,23 +93,73 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
       if let ex { error = ex; return }
       guard ok else { error = writer.error?.localizedDescription ?? "não começou a gravar"; return }
       start = pts
+      aPreRoll = pendingAudio.filter { CMSampleBufferGetPresentationTimeStamp($0) >= pts }.count
+      drainAudio()   // pré-rolo: o áudio desde o 1º quadro entra antes do 1º segmento fechar (init com as duas trilhas)
     }
     guard writer.status == .writing else { return }
+    if !pendingAudio.isEmpty { drainAudio() }
     if video.isReadyForMoreMediaData {
       var appended = false
       if let ex = CowboyObjC.catching({ appended = self.video.append(sample) }) { error = ex; return }
       if appended { vOK += 1; if firstVideoPTS == nil { firstVideoPTS = pts.seconds }; lastVideoPTS = pts.seconds } else { dropped += 1 }
     } else { dropped += 1 }
   }
+  // PRÉ-ROLO DE ÁUDIO (0.14.2) — as tomadas de 05/12 (0.14.1) chegaram com o init (pedaço 0) declarando SÓ o vídeo e o áudio
+  // aparecendo do 2º fragmento em diante: ffmpeg/AVPlayer paravam no 1º segundo ("could not find corresponding trex id 2").
+  // Causa: com a estabilização Extrema o quadro chega ~1,6 s DEPOIS do seu horário, e o áudio desse intervalo (que já tinha
+  // chegado) era jogado fora por ser anterior ao `start`. O 1º segmento de 1 s ficava sem amostra de áudio e o AVAssetWriter
+  // (perfil mpeg4AppleHLS) monta o init só com as trilhas que têm amostra no 1º segmento. Agora o áudio que chega antes do
+  // 1º quadro fica guardado (cópia própria, últimos 4 s) e entra assim que a sessão começa: o 1º segmento já leva áudio
+  // desde o 1º quadro, o init sai com as duas trilhas e a tomada não perde mais o 1,6 s inicial de som.
+  private var pendingAudio: [CMSampleBuffer] = []
+  private static let preRollSeconds = 4.0, maxQueuedSeconds = 6.0
+  private(set) var aPreRoll = 0
+  static func copyAudio(_ s: CMSampleBuffer) -> CMSampleBuffer {
+    guard let fmt = CMSampleBufferGetFormatDescription(s), let src = CMSampleBufferGetDataBuffer(s) else { return s }
+    var block: CMBlockBuffer?
+    guard CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: src, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                                        offsetToData: 0, dataLength: 0, flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &block) == kCMBlockBufferNoErr, let block else { return s }
+    var out: CMSampleBuffer?
+    guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmt,
+            sampleCount: CMSampleBufferGetNumSamples(s), presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(s), packetDescriptions: nil, sampleBufferOut: &out) == noErr,
+          let out else { return s }
+    return out
+  }
+  private func trimQueue(_ keep: Double) {
+    guard let last = pendingAudio.last else { return }
+    let tl = CMSampleBufferGetPresentationTimeStamp(last).seconds
+    while let f = pendingAudio.first, tl - CMSampleBufferGetPresentationTimeStamp(f).seconds > keep { pendingAudio.removeFirst(); if start != nil { aSkip += 1 } }
+  }
+  /// entrega o áudio guardado na ordem, enquanto a entrada aceitar
+  private func drainAudio() {
+    guard error == nil, !audioDone, let start, let audio, writer.status == .writing else { return }
+    while let s = pendingAudio.first {
+      if CMSampleBufferGetPresentationTimeStamp(s) < start { pendingAudio.removeFirst(); continue }
+      guard audio.isReadyForMoreMediaData else { return }
+      pendingAudio.removeFirst()
+      var ok = false
+      if let ex = CowboyObjC.catching({ ok = audio.append(s) }) { error = ex; return }
+      if ok { aOK += 1; aSamples += CMSampleBufferGetNumSamples(s); if firstAudioPTS == nil { firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(s).seconds } } else { aSkip += 1 }
+    }
+  }
   func appendAudio(_ sample: CMSampleBuffer) {
-    guard error == nil, !audioDone, let start, let audio, writer.status == .writing, CMSampleBufferGetPresentationTimeStamp(sample) >= start else { return }
-    guard audio.isReadyForMoreMediaData else { aSkip += 1; return }
-    var ok = false
-    if let ex = CowboyObjC.catching({ ok = audio.append(sample) }) { error = ex; return }
-    if ok { aOK += 1; aSamples += CMSampleBufferGetNumSamples(sample); if firstAudioPTS == nil { firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(sample).seconds } } else { aSkip += 1 }
+    guard error == nil, !audioDone, audio != nil else { return }
+    if start == nil {
+      guard writer.status == .unknown || writer.status == .writing else { return }
+      pendingAudio.append(Self.copyAudio(sample)); trimQueue(Self.preRollSeconds)
+      return
+    }
+    guard let start, writer.status == .writing, CMSampleBufferGetPresentationTimeStamp(sample) >= start else { return }
+    // fila em vez de descarte quando a entrada está cheia (antes: amostra perdida = buraco no som)
+    if !pendingAudio.isEmpty || !(audio?.isReadyForMoreMediaData ?? false) {
+      pendingAudio.append(Self.copyAudio(sample)); trimQueue(Self.maxQueuedSeconds)
+      drainAudio(); return
+    }
+    pendingAudio.append(sample); drainAudio()
   }
   func finish(_ done: @escaping @Sendable (Bool) -> Void) {
     guard start != nil, writer.status == .writing else { if writer.status == .writing || writer.status == .unknown { _ = CowboyObjC.catching { self.writer.cancelWriting() } }; done(false); return }
+    drainAudio(); pendingAudio.removeAll()
     let w = writer
     let ex = CowboyObjC.catching {
       self.video.markAsFinished(); if !self.audioDone { self.audio?.markAsFinished() }
@@ -119,6 +169,11 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   }
   func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data, segmentType: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
     segs += 1; segBytes += segmentData.count
+    // 0.14.2: confere o init — gravador com áudio cujo init não declara a trilha de som = tomada que não toca no servidor
+    if segmentType == .initialization {
+      let soun = segmentData.range(of: Data("soun".utf8)) != nil
+      Diag.step("init-trilhas", ["audio_no_init": soun, "tem_audio": audio != nil, "pre_rolo": aPreRoll, "a": aOK, "bytes": segmentData.count], send: !soun && audio != nil)
+    }
     onSegment?(segmentData)
   }
 }
