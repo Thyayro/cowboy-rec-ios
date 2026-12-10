@@ -24,6 +24,8 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   private(set) var vOK = 0, aOK = 0, aSkip = 0, segs = 0, segBytes = 0
   // 0.13.0 (pedaços do ProRes): amostras de áudio que entraram e horários do 1º/último quadro — a emenda no PC usa isso
   private(set) var aSamples = 0, firstVideoPTS: Double?, lastVideoPTS: Double?, firstAudioPTS: Double?
+  private(set) var aGapFills = 0, aGapSec = 0.0   // 0.14.3: buracos do microfone preenchidos com silêncio
+  private var lastAudioEnd: CMTime?
   private var writingStarted = false
   /// startWriting adiantado (cria o arquivo e o codificador) — chamado fora da fila de quadros
   func prestart() -> Bool {
@@ -134,13 +136,55 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   private func drainAudio() {
     guard error == nil, !audioDone, let start, let audio, writer.status == .writing else { return }
     while let s = pendingAudio.first {
-      if CMSampleBufferGetPresentationTimeStamp(s) < start { pendingAudio.removeFirst(); continue }
+      let pts = CMSampleBufferGetPresentationTimeStamp(s)
+      if pts < start { pendingAudio.removeFirst(); continue }
       guard audio.isReadyForMoreMediaData else { return }
+      // 0.14.3 (10/12): BURACO NO MICROFONE vira SILÊNCIO. Na contemplação de 09/12 o iPhone apertou de memória aos 72 s e o microfone
+      // perdeu 1,40 s; o AAC deste gravador emendou o som sem o vão e tudo depois ficou 1,40 s ADIANTADO (o ProRes, que grava pelo
+      // horário, deixou o vão e ficou certo). Agora o vão é preenchido com silêncio no horário certo, em blocos de até 0,5 s.
+      if let end = lastAudioEnd {
+        let gap = CMTimeSubtract(pts, end).seconds
+        if gap > 0.03 && gap < 30, let sr = Self.sampleRate(s) {
+          var t = end, left = Int((gap * sr).rounded())
+          while left > 0 {
+            guard audio.isReadyForMoreMediaData else { lastAudioEnd = t; return }
+            let n = min(left, Int(sr / 2))
+            guard let sil = Self.silence(like: s, at: t, frames: n) else { left = 0; break }
+            var ok = false
+            if let ex = CowboyObjC.catching({ ok = audio.append(sil) }) { error = ex; return }
+            if !ok { break }
+            t = CMTimeAdd(t, CMTime(value: CMTimeValue(n), timescale: CMTimeScale(sr))); left -= n
+          }
+          aGapFills += 1; aGapSec += gap; lastAudioEnd = t
+        }
+      }
       pendingAudio.removeFirst()
       var ok = false
       if let ex = CowboyObjC.catching({ ok = audio.append(s) }) { error = ex; return }
-      if ok { aOK += 1; aSamples += CMSampleBufferGetNumSamples(s); if firstAudioPTS == nil { firstAudioPTS = CMSampleBufferGetPresentationTimeStamp(s).seconds } } else { aSkip += 1 }
+      if ok {
+        aOK += 1; aSamples += CMSampleBufferGetNumSamples(s); if firstAudioPTS == nil { firstAudioPTS = pts.seconds }
+        if let sr = Self.sampleRate(s) { lastAudioEnd = CMTimeAdd(pts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(s)), timescale: CMTimeScale(sr))) }
+      } else { aSkip += 1 }
     }
+  }
+  static func sampleRate(_ s: CMSampleBuffer) -> Double? {
+    guard let f = CMSampleBufferGetFormatDescription(s), let a = CMAudioFormatDescriptionGetStreamBasicDescription(f)?.pointee, a.mSampleRate > 0 else { return nil }
+    return a.mSampleRate
+  }
+  /// bloco de silêncio PCM no mesmo formato da amostra do microfone, começando em `t`
+  static func silence(like s: CMSampleBuffer, at t: CMTime, frames: Int) -> CMSampleBuffer? {
+    guard frames > 0, let fmt = CMSampleBufferGetFormatDescription(s), let a = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
+          a.mFormatID == kAudioFormatLinearPCM, a.mBytesPerFrame > 0 else { return nil }
+    let planar = (a.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+    let bytes = Int(a.mBytesPerFrame) * frames * (planar ? Int(max(1, a.mChannelsPerFrame)) : 1)
+    var block: CMBlockBuffer?
+    guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes, blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == kCMBlockBufferNoErr,
+          let block, CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes) == kCMBlockBufferNoErr else { return nil }
+    var out: CMSampleBuffer?
+    guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmt,
+            sampleCount: frames, presentationTimeStamp: t, packetDescriptions: nil, sampleBufferOut: &out) == noErr else { return nil }
+    return out
   }
   func appendAudio(_ sample: CMSampleBuffer) {
     guard error == nil, !audioDone, audio != nil else { return }
@@ -1623,7 +1667,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         gyro?.close()
         if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
         CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
-        Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "status": writer.statusCode])
+        Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "a_buracos": writer.aGapFills, "a_buracos_s": String(format: "%.2f", writer.aGapSec), "status": writer.statusCode])
         self.publish { self.finishing = false; if !ok { self.status = "A gravação terminou com erro — o que já subiu está salvo na nuvem" } }
       }
     }
