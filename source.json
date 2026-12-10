@@ -1,0 +1,109 @@
+{
+  "name": "Cowboy Rec",
+  "identifier": "com.cowboy.rec.source",
+  "subtitle": "Versões do Cowboy Rec",
+  "sourceURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/source.json",
+  "iconURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/icon.png",
+  "tintColor": "#F5C518",
+  "apps": [
+    {
+      "name": "Cowboy Rec",
+      "bundleIdentifier": "com.cowboy.rec.personal",
+      "developerName": "Cowboy do Consórcio",
+      "subtitle": "Apple Log direto na nuvem",
+      "localizedDescription": "Câmera Apple Log que grava direto na nuvem Cowboy.",
+      "iconURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/icon.png",
+      "tintColor": "#F5C518",
+      "category": "photo-video",
+      "versions": [
+        {
+          "version": "0.14.4",
+          "date": "2026-12-10T05:13:33Z",
+          "localizedDescription": "0.14.4 — som nunca adianta depois de aperto de memória + envio em 2º plano completo\n\n- Buraco do microfone (aperto de memória) vira silêncio no horário certo: o som não fica adiantado depois de uma travada.\n- Tudo da 0.14.3: envio em 2º plano repete falha, manda o 'terminou' e os acompanhantes, horário exato do som pro servidor.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.4-test/CowboyRec-0.14.4-unsigned.ipa",
+          "size": 2734408,
+          "minOSVersion": "17.2",
+          "buildVersion": "97"
+        },
+        {
+          "version": "0.14.3",
+          "date": "2026-12-10T04:19:52Z",
+          "localizedDescription": "0.14.3 — envio em 2º plano completo + sincronia exata do som\n\n- Envio em 2º plano: pedaço que falhar volta sozinho pra fila do iOS (espera crescente, até 30 tentativas).\n- O aviso de 'terminou' e os acompanhantes (miniatura, giroscópio, LUT) também sobem com o app fora da tela; o servidor fecha a tomada quando chega o último pedaço.\n- O app manda o horário exato do 1º som e do 1º quadro: o servidor alinha o áudio sem estimativa.\n- Fechar o app arrastando no seletor ainda faz o iOS cancelar o envio (regra do iOS); bloquear a tela ou trocar de app não para.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.3-test/CowboyRec-0.14.3-unsigned.ipa",
+          "size": 2730677,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.2",
+          "date": "2026-12-06T06:25:53Z",
+          "localizedDescription": "Cowboy Rec 0.14.2\n\nConserto do envio em fMP4: o init (pedaço 0) agora sai com vídeo + áudio. Com a estabilização Extrema o áudio anterior ao 1º quadro era descartado, o 1º segmento ficava sem som e o init só declarava o vídeo — as tomadas de 05/12 não tocavam (1 s). Agora há pré-rolo de áudio (4 s) e fila quando o gravador está cheio; de quebra a tomada não perde mais ~1,6 s de som no início. Diag 'init-trilhas' avisa se algum init sair sem áudio.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.2-test/CowboyRec-0.14.2-unsigned.ipa",
+          "size": 2723721,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.1",
+          "date": "2026-11-25T03:21:58Z",
+          "localizedDescription": "Cowboy Rec 0.14.1\n\nTroca de lente sem quebra de posição na tela sem atraso (padrão do modo mestre): a troca não entra mais como tremor, sai o alinhador antigo da tela e entra o dissolve de 0,18 s. Mantém a Régua mm da 0.14.0.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.1-test/CowboyRec-0.14.1-unsigned.ipa",
+          "size": 2721006,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.0",
+          "date": "2026-11-25T03:01:23Z",
+          "localizedDescription": "Cowboy Rec 0.14.0\n\nScan 3D ganha o tipo Régua mm (peça em cima do monitor com a Mesa mm): foco travado e dica de 2 voltas. O PC mede e devolve STL em mm, pegada SVG/DXF e furos. Feito em cima da 0.13.9.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.0-test/CowboyRec-0.14.0-unsigned.ipa",
+          "size": 2721491,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.13.9",
+          "date": "2026-11-25T02:53:16Z",
+          "localizedDescription": "Cowboy Rec 0.13.9\n\nModo mestre com a Extrema (estabilização mais forte da Apple) como padrão; o formato 4K30 é escolhido entre os que aceitam a Extrema. Diagnóstico registra a estabilização pedida, aplicada e a que o formato aceita.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.13.9-test/CowboyRec-0.13.9-unsigned.ipa",
+          "size": 2718522,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.13.8",
+          "date": "2026-11-25T01:40:07Z",
+          "localizedDescription": "Cowboy Rec 0.13.8\n\nMODO MESTRE (trabalho pesado e longo): com o mestre ProRes ligado, câmera a 30 qps no mesmo 4K, tela sem atraso em Log cru, e gravando sem conversão, sem efeitos, sem envio (sobe ao parar) e com áudio cru. Desligar o mestre volta ao formato escolhido.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.13.8-test/CowboyRec-0.13.8-unsigned.ipa",
+          "size": 2716510,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.13.7",
+          "date": "2026-11-25T01:05:46Z",
+          "localizedDescription": "Cowboy Rec 0.13.7\n\nEspaço REAL do iPhone (o mestre parava com Disco Cheio antes do aviso), folga de 5 GB, a tela diz quantos minutos de mestre cabem ao gravar, e o aviso de envio não pisca mais durante a gravação.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.13.7-test/CowboyRec-0.13.7-unsigned.ipa",
+          "size": 2714680,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Gravar vídeo.",
+          "NSMicrophoneUsageDescription": "Gravar o som do vídeo.",
+          "NSPhotoLibraryUsageDescription": "Mandar vídeos da galeria.",
+          "NSPhotoLibraryAddUsageDescription": "Salvar na galeria."
+        }
+      },
+      "version": "0.14.4",
+      "versionDate": "2026-12-10T05:13:33Z",
+      "versionDescription": "0.14.4 — som nunca adianta depois de aperto de memória + envio em 2º plano completo\n\n- Buraco do microfone (aperto de memória) vira silêncio no horário certo: o som não fica adiantado depois de uma travada.\n- Tudo da 0.14.3: envio em 2º plano repete falha, manda o 'terminou' e os acompanhantes, horário exato do som pro servidor.",
+      "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.4-test/CowboyRec-0.14.4-unsigned.ipa",
+      "size": 2734408
+    }
+  ],
+  "news": []
+}
