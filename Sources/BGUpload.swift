@@ -93,6 +93,7 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     if !(200..<300).contains(code) || error != nil, retryIfTransient(task, error: error, code: code) { return }
     let json = body.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
     if desc.hasPrefix("prores|") { ProResUploader.shared.bgDone(desc: desc, code: error == nil ? code : 0, json: json); return }
+    if desc.hasPrefix("side|") || desc.hasPrefix("stop|") { CloudStream.shared.bgMetaDone(desc: desc, code: error == nil ? code : 0, json: json); return }
     let parts = desc.split(separator: "|")
     guard parts.count == 2, let seq = Int(parts[1]) else { return }
     CloudStream.shared.bgDone(cid: String(parts[0]), seq: seq, code: error == nil ? code : 0, json: json)

@@ -30,6 +30,8 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     var body: Data
     var title: String
     var dead: String?
+    var a0: Double? = nil   // 0.14.3: relógio da câmera (s) da 1ª amostra de som entregue ao gravador
+    var v0: Double? = nil   // 0.14.3: idem, 1º quadro — o servidor alinha o áudio por eles (sincronia exata)
   }
   private final class Take {
     var m: Manifest
@@ -115,12 +117,16 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     kick()
   }
   func side(_ cid: String, kind: String, data: Data) { try? data.write(to: sideFile(cid, kind: kind), options: .atomic) }
-  func close(_ cid: String, durationMs: Int) {
+  func close(_ cid: String, durationMs: Int, a0: Double? = nil, v0: Double? = nil) {
     lock.lock()
     if let t = takes.first(where: { $0.m.cid == cid }) {
-      t.m.closed = true; t.m.durationMs = max(t.m.durationMs, durationMs); let wasDead = t.m.dead != nil; lock.unlock()
+      t.m.closed = true; t.m.durationMs = max(t.m.durationMs, durationMs); t.m.a0 = a0 ?? t.m.a0; t.m.v0 = v0 ?? t.m.v0
+      let wasDead = t.m.dead != nil; lock.unlock()
       if wasDead { spillAll() } else { save(t) }   // spillAll também grava o take.json
       if wasDead { refreshKept() }
+      // 0.14.3: a câmera fecha a tomada DEPOIS de o app ir pro fundo — entrega o resto (e o "terminou") ao iOS de novo
+      lock.lock(); let bg = bgMode; lock.unlock()
+      if bg { spillAll(); handOffToSystem() }
     } else { lock.unlock() }
     kick()
   }
@@ -173,6 +179,27 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
           queued += 1; any = true
         }
         if any { takesN += 1 }
+        // 0.14.3: tomada já fechada no iPhone — acompanhantes (thumb, giroscópio, LUT…) e o "terminou" também sobem pelo iOS.
+        // O servidor espera o último pedaço chegar pra fechar (o iOS entrega fora de ordem). Até a 0.14.2 isso só saía com o
+        // app aberto: em 09/12 todos os pedaços subiram e a tomada ficou "gravando" até abrir o app.
+        self.lock.lock(); let closed = t.m.closed, produced = t.m.produced; let body = closed ? self.stopBody(t, chunks: produced) : [:]; self.lock.unlock()
+        if closed {
+          for kind in ["thumb", "gcsv", "space", "cube", "fx"] where !already.contains("side|\(cid)|\(kind)") {
+            let f = self.sideFile(cid, kind: kind); guard FileManager.default.fileExists(atPath: f.path) else { continue }
+            var r = URLRequest(url: URL(string: "/api/rec/side?take=\(take)&kind=\(kind)", relativeTo: Self.origin)!.absoluteURL)
+            r.httpMethod = "PUT"; r.setValue(cookie, forHTTPHeaderField: "Cookie")
+            r.setValue(kind == "thumb" ? "image/jpeg" : "text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            BGUpload.shared.upload(request: r, file: f, desc: "side|\(cid)|\(kind)", low: false)
+          }
+          if !already.contains("stop|\(cid)"), let data = try? JSONSerialization.data(withJSONObject: body) {
+            let f = t.dir.appendingPathComponent("stop.json")
+            if (try? data.write(to: f, options: .atomic)) != nil {
+              var r = URLRequest(url: URL(string: "/api/rec/stop", relativeTo: Self.origin)!.absoluteURL)
+              r.httpMethod = "POST"; r.setValue(cookie, forHTTPHeaderField: "Cookie"); r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+              BGUpload.shared.upload(request: r, file: f, desc: "stop|\(cid)", low: false)
+            }
+          }
+        }
       }
       Diag.step("envio-2o-plano", ["pedacos": queued, "tomadas": takesN, "ja_no_ios": already.count])
     }
@@ -183,6 +210,23 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     guard was else { return }
     BGUpload.shared.cancelAll { n in if n > 0 { Diag.step("envio-2o-plano-volta", ["canceladas": n]) } }
     kick()
+  }
+  /// 0.14.3: resultado de acompanhante ("side|cid|kind") ou do "terminou" ("stop|cid") enviados pelo iOS em 2º plano.
+  func bgMetaDone(desc: String, code: Int, json: [String: Any]) {
+    let p = desc.split(separator: "|").map(String.init); guard p.count >= 2 else { return }
+    let cid = p[1], dir = root.appendingPathComponent(cid)
+    if p[0] == "side", p.count == 3, (200..<300).contains(code) || code == 400 { try? FileManager.default.removeItem(at: sideFile(cid, kind: p[2])); return }
+    guard p[0] == "stop" else { return }
+    if code == 404 || code == 410 { return }   // o laço normal decide ao abrir o app
+    guard (200..<300).contains(code) else { return }
+    let status = json["status"] as? String ?? "?"
+    Diag.step("envio-2o-plano-terminou", ["cid": cid, "status": status])
+    // fechou de verdade e não sobrou pedaço no iPhone: a tomada sai do aparelho (como no finish do laço normal)
+    let left = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".m4s") }
+    if status == "done" && left.isEmpty {
+      try? FileManager.default.removeItem(at: dir)
+      lock.lock(); takes.removeAll { $0.m.cid == cid }; lock.unlock(); refreshCounters()
+    }
   }
   /// Resultado de um pedaço enviado pelo iOS (pode chegar com o app recém-acordado em 2º plano, sem a fila carregada:
   /// trabalha direto nos arquivos). Só apaga do iPhone com recibo do servidor.
@@ -438,7 +482,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       let (code, _) = try await call("/api/rec/side?take=\(t.m.take!)&kind=\(kind)", method: "PUT", data: data, cookie: cookie, type: kind == "thumb" ? "image/jpeg" : "text/plain; charset=utf-8")
       if (200..<300).contains(code) || code == 400 { try? FileManager.default.removeItem(at: url) } else { throw CloudCallError.http(code) }
     }
-    let (code, j) = try await call("/api/rec/stop", method: "POST", json: ["take": t.m.take!, "chunks": chunks, "duration_ms": t.m.durationMs, "reason": "iPhone nativo — direto na nuvem"], cookie: cookie)
+    let (code, j) = try await call("/api/rec/stop", method: "POST", json: stopBody(t, chunks: chunks), cookie: cookie)
     if code == 404 || code == 410 { dead(t, j["error"] as? String ?? "Tomada não existe mais no servidor"); return }
     guard (200..<300).contains(code) else { throw CloudCallError.http(code) }
     let status = j["status"] as? String ?? "?"
@@ -446,6 +490,11 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     try? FileManager.default.removeItem(at: t.dir)
     lock.lock(); takes.removeAll { $0 === t }; lock.unlock()
     setHealth(.ok, status == "done" ? "Tomada completa na nuvem" : "Tomada salva (\(status))")
+  }
+  private func stopBody(_ t: Take, chunks: Int) -> [String: Any] {
+    var b: [String: Any] = ["take": t.m.take!, "chunks": chunks, "duration_ms": t.m.durationMs, "reason": "iPhone nativo — direto na nuvem"]
+    if let a = t.m.a0 { b["a0"] = a }; if let v = t.m.v0 { b["v0"] = v }
+    return b
   }
   // recusa definitiva do servidor: a tomada sai da fila mas FICA no iPhone (spill grava o que estava na memória)
   private func dead(_ t: Take, _ why: String) {

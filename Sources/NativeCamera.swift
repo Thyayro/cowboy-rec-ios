@@ -1622,7 +1622,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       writer.finish { ok in
         gyro?.close()
         if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
-        CloudStream.shared.close(cid, durationMs: duration)
+        CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
         Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "status": writer.statusCode])
         self.publish { self.finishing = false; if !ok { self.status = "A gravação terminou com erro — o que já subiu está salvo na nuvem" } }
       }
