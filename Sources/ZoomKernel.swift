@@ -1246,7 +1246,10 @@ struct GlideCurve {
   func z(at t: Double) -> Double {
     if t <= 0 { return exp(x0) }
     if t >= total { return exp(x1) }
-    if Self.constantSpeed { return exp(x0 + (x1 - x0) * Self.trapezoid(t / total)) }
+    // 0.14.7 (18/12 16:07, operador: "velocidade sem curva — speed crescente e decrescente"; trecho: +41% a cada 67 ms e parada
+    // quase seca): curva SUAVE no log do zoom — sai parado, acelera, desacelera e chega parado, sem tranco (smootherstep:
+    // aceleração zero nas pontas). Mesma duração. Ida e volta iguais.
+    if Self.constantSpeed { let u = t / total; return exp(x0 + (x1 - x0) * u * u * u * (u * (u * 6 - 15) + 10)) }
     if tb == 0 { let k = t / ta; return exp(x0 + (x1 - x0) * k * k * (3 - 2 * k)) }
     if t < ta { return exp(Self.hermite(x0, xa, 0, vj, ta, t / ta)) }
     return exp(Self.hermite(xa, x1, vj, 0, tb, (t - ta) / tb))
@@ -1273,7 +1276,7 @@ struct GlideCurve {
 // Sem borda: a geometria fica dentro da sobra do corte da tela (a tela mostra 1/corte do quadro rápido).
 final class LiveLock: @unchecked Sendable {
   static var on = true
-  static let maxWait = 0.07        // s segurando o último quadro da lente velha (0.14.6: era 0,22 = tela congelada visível; ~2 quadros a 30 qps)
+  static let maxWait = 0.035       // s segurando o último quadro da lente velha (0.14.7: ≤1 quadro a 30 qps — no aparelho a tela parava até 150 ms na chegada)
   static let releaseLog = 0.12     // ln do zoom pra soltar tudo (clique 0,5→5 = ln 10 ≈ 2,3: solta no começo do movimento)
   private let lock = NSLock()
   private var held = SwitchGeometry(exact: true)

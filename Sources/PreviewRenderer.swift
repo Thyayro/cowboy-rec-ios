@@ -36,6 +36,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   private var fastSid = 0                                   // 0.14.1: lente do quadro rápido
   private var prevLive: (image: CIImage, sid: Int)?        // 0.14.1: último quadro mostrado na tela sem atraso
   private var liveXfade: (image: CIImage, t0: Double)?
+  // 0.14.7: lente que a tela acabou de deixar (pisca de volta por 1 quadro logo depois da troca = ignorado)
+  private var liveLeft: (sid: Int, t: Double)?
+  static let liveXfadeDur = 0.35   // tela sem atraso: dissolve da troca mais longo e suave (0,18 s era tranco na chegada)
+  static let flipGuard = 0.3
   // prévia estabilizada: zoom que cada quadro carrega pelo REGISTRO exato do ZoomDriver + trava calibrada no aparelho
   // (ZoomLag/ZoomCalibration); nil = sem calibração aprovada: conta antiga. Só a thread da tela lê e escreve.
   let calibRec = ZoomCalibRecorder()
@@ -572,7 +576,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if first { onCrop?(value) }
   }
   // troca de câmera/formato: a tela segura o último quadro (sem piscar deitado) até chegarem quadros da configuração nova
-  func freeze() { liveLock.reset(); lock.lock(); frozen = true; pending = nil; prevShown = nil; xfade = nil; prevLive = nil; liveXfade = nil; fastBuffer = nil; lastFast = nil; lastStab = nil; arrival.reset(); frameLock.reset(); fastRetry = nil; eis.reset(); fastCorr = (0, 0); shownK.removeAll(); lock.unlock(); zoomTrack.reset(); switchHider.reset() }
+  func freeze() { liveLock.reset(); lock.lock(); frozen = true; pending = nil; prevShown = nil; xfade = nil; prevLive = nil; liveXfade = nil; liveLeft = nil; fastBuffer = nil; lastFast = nil; lastStab = nil; arrival.reset(); frameLock.reset(); fastRetry = nil; eis.reset(); fastCorr = (0, 0); shownK.removeAll(); lock.unlock(); zoomTrack.reset(); switchHider.reset() }
   func thaw(drop: Int = 4) { lock.lock(); frozen = false; dropFrames = drop; zoomHistory.removeAll(); cropSamples.removeAll(); cropFrozen = false; crop = 1.06; shownCrop = 0; nextCalib = 0; calibFast = nil; calibBusy = false; lock.unlock() }
   private func zoomAt(_ t: Double) -> Double? {
     guard let first = zoomHistory.first else { return nil }
@@ -725,6 +729,9 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   }
 
   private func drawLive(_ view: MTKView, _ buffer: CVPixelBuffer, crop: Double, cube: Data?, size: Int, orient: CGImagePropertyOrientation, mirror: Bool, match: LensCorrection, geo: SwitchGeometry, shake: (Double, Double) = (0, 0), pts: Double? = nil, sid: Int = 0, now: Double = CACurrentMediaTime()) {
+    // 0.14.7: medido 18/12 16:07 — depois de chegar o iPhone foi principal → ultra (1 quadro) → principal: a tela não volta pra
+    // lente que acabou de deixar por menos de 0,3 s (fica no último quadro mostrado)
+    if let lf = liveLeft, sid != 0, sid == lf.sid, now - lf.t < Self.flipGuard { return }
     guard let commandQueue, let drawable = view.currentDrawable, let commandBuffer = commandQueue.makeCommandBuffer() else { return }
     let target = view.drawableSize
     guard target.width > 0, target.height > 0 else { return }
@@ -747,11 +754,11 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     } else { image = image.cropped(to: fit) }
     image = image.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(origin: .zero, size: target)))
     // 0.14.1: troca de lente = o mesmo dissolve curto da tela estabilizada (0,18 s), sem deslocar nem ampliar
-    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid { liveXfade = (pv.image, now) }
+    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid { liveXfade = (pv.image, now); liveLeft = (pv.sid, now) }
     let fresh = image
     if let x = liveXfade {
-      let a = (now - x.t0) / Self.xfadeDur
-      if a >= 1 || a < 0 { liveXfade = nil } else { image = x.image.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: image, kCIInputTimeKey: a * a * (3 - 2 * a)]) }
+      let a = (now - x.t0) / Self.liveXfadeDur
+      if a >= 1 || a < 0 { liveXfade = nil } else { image = x.image.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: image, kCIInputTimeKey: a * a * a * (a * (a * 6 - 15) + 10)]) }
     }
     prevLive = (fresh, sid)
     if tap.active { tap.offer(image, size: target, context: context, at: now, pts: pts ?? 0, k: 1, kOld: 1, g: Double(geo.s), gx: Double(geo.tx), gy: Double(geo.ty), z: zoomNow?() ?? 0, lens: LensID.name(buffer) ?? "", focus: focusProbe?() ?? "") }

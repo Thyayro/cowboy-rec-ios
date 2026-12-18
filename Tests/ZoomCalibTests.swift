@@ -629,7 +629,7 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
     lockSim("ESPERADA que não veio: o próximo zoom solta", J: 1.0, inst: (0, 0), fin: (0, 0), gap: 5.0, expect: true)
     // 0.11.12: clique que cruza lente numa tirada só (GlideCurve) — medido 02/11: tele entra ~450 ms depois de parar no IN,
     // ultra ~270 ms depois de parar no OUT
-    print("== clique: velocidade constante ida e volta (0.14.6)")
+    print("== clique: curva suave ida e volta (0.14.7)")
     func glideSim(_ name: String, _ from: Double, _ to: Double, minTotal: Double) {
       let c = GlideCurve(from: from, to: to, dur: 0.16, switches: [2, 10])
       var zs: [Double] = []; var t = 0.0
@@ -644,8 +644,15 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       let txt = String(format: "%@: %.0f ms, passo médio %.2f%%, maior %.2f%% (%.2f× a média), variação no meio %.1f%%", name, c.total * 1000, avg * 100, (moving.max() ?? 0) * 100, (moving.max() ?? 0) / avg, midVar * 100)
       check(abs(zs.first! - from) < 1e-9 && abs(zs.last! - to) < 1e-9, txt + " — começa e termina no lugar")
       check(!steps.contains { $0 < -1e-9 }, txt + " — nunca volta")
-      check(midVar < 0.02, txt + " — velocidade constante no meio")
-      check((moving.max() ?? 0) <= avg * 1.3, txt + " — sem corrida (pico ≤ 1,3× a média)")
+      _ = midVar
+      // acelera até o meio e desacelera depois (curva de velocidade em sino), sem tranco: começo e fim lentos
+      let pk = steps.firstIndex(of: steps.max()!)!
+      var rise = true, fall = true
+      for k in 1...pk where steps[k] < steps[k - 1] - 1e-9 { rise = false }
+      for k in (pk + 1)..<steps.count where steps[k] > steps[k - 1] + 1e-9 { fall = false }
+      check(rise && fall, txt + " — velocidade crescente e depois decrescente")
+      check(steps.first! < avg * 0.35 && moving.last! < avg * 0.35, txt + " — sai e chega devagar")
+      check((moving.max() ?? 0) <= avg * 2.0, txt + " — pico ≤ 2× a média")
       check(c.total >= minTotal - 1e-6, txt + " — dá tempo da lente de destino acordar")
     }
     glideSim("IN 0,5→5", 1, 10, minTotal: 0.5)
@@ -665,28 +672,28 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       guard let g1 = ZoomImage.switchGeo(ultra, main)?.g, let g2 = ZoomImage.switchGeo(main, tele)?.g, let g13 = ZoomImage.switchGeo(ultra, tele)?.g,
         let g2b = ZoomImage.switchGeo(main, teleBig)?.g, let g13b = ZoomImage.switchGeo(ultra, teleBig)?.g else { check(false, "medida das trocas simuladas"); return }
       do {   // soma das duas trocas além da sobra do corte: limitada (sem borda), sobra bem menor que o pulo inteiro
-        let lb = LiveLock(); lb.switched(from: 1, to: 2, at: 0); _ = lb.resolve(from: 1, to: 2, g: g1, at: 0.05, half: half)
-        lb.switched(from: 2, to: 3, at: 0.5); _ = lb.resolve(from: 2, to: 3, g: g2b, at: 0.55, half: half)
+        let lb = LiveLock(); lb.switched(from: 1, to: 2, at: 0); _ = lb.resolve(from: 1, to: 2, g: g1, at: 0.02, half: half)
+        lb.switched(from: 2, to: 3, at: 0.5); _ = lb.resolve(from: 2, to: 3, g: g2b, at: 0.52, half: half)
         let hb = lb.geometry(sensor: 3, zoomStep: 1, half: half)
         let errB = max(abs(hb.s / g13b.s - 1), abs(hb.tx - g13b.tx), abs(hb.ty - g13b.ty)), raw = max(abs(1 - g13b.s), abs(g13b.tx), abs(g13b.ty))
         check(hb.s >= 2 * half - 1e-5 && errB < raw * 0.4, String(format: "0,5→5 além da sobra (%.4f %+.4f %+.4f): limitada a %.4f %+.4f %+.4f, sobra %.2f%% (sem: %.2f%%)", g13b.s, g13b.tx, g13b.ty, hb.s, hb.tx, hb.ty, errB * 100, raw * 100))
       }
       let ll = LiveLock()
       ll.switched(from: 1, to: 2, at: 0)
-      check(ll.holding(at: 0.05), "segura o último quadro da ultra enquanto mede a principal")
-      let st1 = ll.resolve(from: 1, to: 2, g: g1, at: 0.06, half: half)
-      check(!ll.holding(at: 0.07), "medida chegou: solta a tela (" + st1 + ")")
+      check(ll.holding(at: 0.02), "segura o último quadro da ultra enquanto mede a principal")
+      let st1 = ll.resolve(from: 1, to: 2, g: g1, at: 0.03, half: half)
+      check(!ll.holding(at: 0.031), "medida chegou: solta a tela (" + st1 + ")")
       let h1 = ll.geometry(sensor: 2, zoomStep: 1, half: half)
       check(abs(h1.s - g1.s) < 0.002 && abs(h1.tx - g1.tx) < 0.002 && abs(h1.ty - g1.ty) < 0.002, String(format: "principal no enquadramento da ultra: %.4f %+.4f %+.4f", h1.s, h1.tx, h1.ty))
       ll.switched(from: 2, to: 3, at: 0.2)
       check(ll.resolve(from: 1, to: 2, g: g1, at: 0.21, half: half) == "troca anterior (ignorada)", "medida velha não apaga a troca em andamento")
-      _ = ll.resolve(from: 2, to: 3, g: nil, at: 0.25, half: half)   // (sem medida: volta pra principal abaixo)
+      _ = ll.resolve(from: 2, to: 3, g: nil, at: 0.22, half: half)   // (sem medida: volta pra principal abaixo)
       check(ll.geometry(sensor: 3, zoomStep: 1, half: half).isIdentity, "troca sem medida: lente nova como ela é")
       // refaz a ultra→principal pro resto do teste
       ll.reset(); ll.switched(from: 1, to: 2, at: 0.3); _ = ll.resolve(from: 1, to: 2, g: g1, at: 0.32, half: half)
       check(ll.geometry(sensor: 2, zoomStep: 1, half: half) == h1, "de novo a principal enquadrada")
       ll.switched(from: 2, to: 3, at: 0.5)
-      _ = ll.resolve(from: 2, to: 3, g: g2, at: 0.55, half: half)
+      _ = ll.resolve(from: 2, to: 3, g: g2, at: 0.52, half: half)
       let h2 = ll.geometry(sensor: 3, zoomStep: 1, half: half)
       let err = max(abs(h2.s / g13.s - 1), abs(h2.tx - g13.tx), abs(h2.ty - g13.ty))
       check(err < 0.006, String(format: "0,5→5 = duas trocas, uma imagem parada: tele composta %.4f %+.4f %+.4f × direta %.4f %+.4f %+.4f (erro %.2f%%)", h2.s, h2.tx, h2.ty, g13.s, g13.tx, g13.ty, err * 100))
@@ -705,8 +712,8 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       _ = ll.resolve(from: 3, to: 2, g: g2, at: 1.0 + LiveLock.maxWait + 0.05, half: half)
       check(ll.geometry(sensor: 2, zoomStep: 1, half: half).isIdentity, "medida tarde: lente nova como ela é")
       ll.switched(from: 2, to: 1, at: 2.0)
-      _ = ll.resolve(from: 2, to: 1, g: nil, at: 2.05, half: half)
-      check(ll.geometry(sensor: 1, zoomStep: 1, half: half).isIdentity && !ll.holding(at: 2.06), "sem medida: só o dissolve")
+      _ = ll.resolve(from: 2, to: 1, g: nil, at: 2.02, half: half)
+      check(ll.geometry(sensor: 1, zoomStep: 1, half: half).isIdentity && !ll.holding(at: 2.03), "sem medida: só o dissolve")
       // sem borda: dentro da sobra do corte da tela
       let c = LiveLock.clamp(SwitchGeometry(s: 0.85, tx: 0.08, ty: -0.09, exact: true), half: half)
       check(c.s >= 2 * half - 1e-5 && abs(c.tx) <= 0.5 * c.s - half + 1e-5 && abs(c.ty) <= 0.5 * c.s - half + 1e-5, String(format: "pulo grande fica dentro da sobra: %.4f %+.4f %+.4f", c.s, c.tx, c.ty))
