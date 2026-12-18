@@ -700,7 +700,7 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       check(ll.geometry(sensor: 3, zoomStep: 1, half: half) == h2, "zoom parado: segura até o próximo zoom")
       // próximo zoom (pinça lenta 2%/desenho): solta pelo movimento, sem degrau
       var prev = h2, maxJump: Float = 0
-      for _ in 0..<40 {
+      for _ in 0..<160 {
         let g = ll.geometry(sensor: 3, zoomStep: exp(0.02), half: half)
         maxJump = max(maxJump, abs(g.s - prev.s), abs(g.tx - prev.tx), abs(g.ty - prev.ty)); prev = g
       }
@@ -753,6 +753,22 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       _ = l2.plan(sid: 11, z0: 1, z1: 10, half: half, at: 101); _ = l2.geometry(sensor: 11, zoomStep: 1.1, half: half, zNow: 10)
       l2.switched(from: 11, to: 12, at: 102); _ = l2.resolve(from: 11, to: 12, g: nil, at: 102.01, half: half)
       check(abs(l2.geometry(sensor: 12, zoomStep: 1, half: half).s - p) < 1e-3, "medida falhou: lente nova com o mesmo preparo")
+      // VOLTA (clique pro outro lado, sem troca lembrada): o segurado sai espalhado no zoom inteiro, nunca de uma vez
+      do {
+        let lv = LiveLock(); _ = lv.geometry(sensor: 11, zoomStep: 1, half: half)
+        _ = lv.plan(sid: 11, z0: 1, z1: 10, half: half, at: 101); _ = lv.geometry(sensor: 11, zoomStep: 1, half: half, zNow: 10)
+        lv.switched(from: 11, to: 12, at: 102); _ = lv.resolve(from: 11, to: 12, g: gw, at: 102.01, half: half)
+        let h0 = lv.geometry(sensor: 12, zoomStep: 1, half: half)
+        let st2 = lv.plan(sid: 12, z0: 10, z1: 1, half: half, at: 104)
+        var prev = h0, maxJ: Float = 0, n = 30
+        for i in 1...n {
+          let z = exp(log(10.0) * (1 - Double(i) / Double(n)))
+          let g = lv.geometry(sensor: 12, zoomStep: exp(-log(10.0) / Double(n)), half: half, zNow: z)
+          maxJ = max(maxJ, abs(g.s - prev.s), abs(g.tx - prev.tx), abs(g.ty - prev.ty)); prev = g
+        }
+        check(prev.isIdentity, "volta: no fim do zoom a lente está pura (" + st2 + ")")
+        check(maxJ < 0.03, String(format: "volta: segurado sai espalhado, maior passo %.2f%% por quadro (antes saía nos 2 primeiros)", maxJ * 100))
+      }
       // sem troca lembrada pro outro lado: não prepara
       check(!LiveLock().plan(sid: 12, z0: 10, z1: 1, half: half, at: 103).hasPrefix("preparo"), "sentido sem troca lembrada não prepara")
       check(LiveLock.memory(from: 11, to: 12, at: 100 + LiveLock.memAge + 1) == nil, "pulo lembrado vence (muda com a distância)")

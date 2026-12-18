@@ -1284,15 +1284,17 @@ final class LiveLock: @unchecked Sendable {
   // a lente nova entra medida contra a velha dentro dessa sobra e fica até o próximo zoom. Medida que falha mantém o preparo.
   static var on = true
   static let maxWait = 0.035       // s segurando o último quadro da lente velha (≤1 quadro a 30 qps)
-  static let releaseLog = 0.12     // ln do zoom pra soltar tudo
-  static let maxPrep: Float = 1.25
+  static let releaseLog = 0.35     // ln do zoom pra soltar (pinça; o clique solta pelo progresso dele)
+  static let maxPrep: Float = 1.35   // 0.14.10: 14,5% de lado medido de perto (1,25 deixava 4,4% sem corrigir)
   static let memAge = 900.0        // s: pulo lembrado vale 15 min (muda com a distância do objeto)
   private let lock = NSLock()
   private var held = SwitchGeometry(exact: true)
   private var heldSid = 0
   private var pending: (from: Int, to: Int, t0: Double, wait: Double)?
   static let expectedWait = 0.1   // 0.14.9: troca esperada (preparo/lembrado) — no aparelho a medida chegou tarde pros 35 ms
-  private var prep: (a: SwitchGeometry, p: Float, z0: Double, z1: Double, sid: Int, done: Bool)?
+  // 0.14.10: o clique leva o segurado de `a` até `t` pelo PROGRESSO do zoom (espalhado no movimento inteiro, nunca de uma vez);
+  // trocando de lente no meio, continua de onde estava na lente nova (k0 = progresso na troca)
+  private var prep: (a: SwitchGeometry, t: SwitchGeometry, z0: Double, z1: Double, sid: Int, k0: Float, k: Float)?
   func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; pending = nil; prep = nil; lock.unlock() }
   // ---- memória da sessão: pulo da lente (nova → velha, quadro rápido) por par e sentido do zoom
   private static let memLock = NSLock()
@@ -1314,7 +1316,7 @@ final class LiveLock: @unchecked Sendable {
   }
   // ampliação da lente velha que deixa a nova (pulo g) caber sem borda: 0,5·P·s − half ≥ P·(|t|·1,2 + 0,004)
   static func prepFor(_ g: SwitchGeometry, half: Float) -> Float {
-    let m = max(abs(g.tx), abs(g.ty)) * 1.2 + 0.004
+    let m = max(abs(g.tx), abs(g.ty)) * 1.1 + 0.004
     let den = 0.5 * g.s - m
     guard den > 0.2 else { return maxPrep }
     return min(maxPrep, max(1, half / den))
@@ -1332,10 +1334,14 @@ final class LiveLock: @unchecked Sendable {
   @discardableResult func plan(sid: Int, z0: Double, z1: Double, half: Float, at t: Double) -> String {
     guard Self.on, sid != 0, z0 > 0, z1 > 0, abs(log(z1 / z0)) > 0.05 else { return "sem preparo" }
     lock.lock(); defer { lock.unlock() }
-    guard let e = Self.expected(from: sid, up: z1 > z0, at: t) else { prep = nil; return "sem troca lembrada" }
-    let p = Self.prepFor(e.g, half: half)
     let a = heldSid == sid ? held : SwitchGeometry(exact: true)
-    prep = (a, p, z0, z1, sid, false)
+    guard let e = Self.expected(from: sid, up: z1 > z0, at: t) else {
+      // sem troca lembrada: o que estiver segurado sai junto com o zoom (espalhado), nada de preparo
+      prep = a.isIdentity ? nil : (a, SwitchGeometry(exact: true), z0, z1, sid, 0, 0)
+      return a.isIdentity ? "sem troca lembrada" : "sem troca lembrada (solta o segurado no movimento)"
+    }
+    let p = Self.prepFor(e.g, half: half)
+    prep = (a, SwitchGeometry(s: p, tx: 0, ty: 0, exact: true), z0, z1, sid, 0, 0)
     return String(format: "preparo %.3f pra %d (lembrado %.4f %+.4f %+.4f)", p, e.to, e.g.s, e.g.tx, e.g.ty)
   }
   // a saída rápida viu a troca e vai medir: a tela segura o último quadro da lente velha
@@ -1355,13 +1361,15 @@ final class LiveLock: @unchecked Sendable {
     let late = pending.map { t - $0.t0 > $0.wait } ?? true
     pending = nil
     heldSid = to
-    if let pr = prep, pr.sid == from { prep = nil }   // o resto do movimento (se houver) solta
     guard let g, !late else {
-      // sem medida a tempo: a lente nova fica com o MESMO enquadramento extra da velha (nunca um pulo a mais que o do iPhone)
-      held = Self.clamp(SwitchGeometry(s: base.s, tx: 0, ty: 0, exact: true), half: half)
-      return (g == nil ? "sem medida" : "medida tarde") + String(format: " (mantém o preparo %.4f)", base.s)
+      // sem medida a tempo: a lente nova fica com o MESMO enquadramento da velha (nunca um pulo a mais que o do iPhone)
+      held = Self.clamp(base, half: half)
+      if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
+      return (g == nil ? "sem medida" : "medida tarde") + String(format: " (mantém %.4f %+.4f %+.4f)", base.s, base.tx, base.ty)
     }
     held = Self.clamp(SwitchPlan.compose(base, g), half: half)
+    // troca no meio do clique: o resto do movimento continua levando (agora a lente nova) até o alvo, de onde está
+    if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
     return String(format: "enquadrada %.4f %+.4f %+.4f (preparo/segurada antes %.4f %+.4f %+.4f)", held.s, held.tx, held.ty, base.s, base.tx, base.ty)
   }
   // segurando o último quadro da lente velha (a tela não desenha a nova ainda)
@@ -1375,16 +1383,18 @@ final class LiveLock: @unchecked Sendable {
   func geometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double = 0) -> SwitchGeometry {
     guard Self.on else { return .identity }
     lock.lock(); defer { lock.unlock() }
-    if let pr = prep, pr.sid == sensor, zNow > 0 {   // (done = já chegou: vira segurado comum)
-      // preparo pelo PROGRESSO do zoom do clique (suave), saindo do que já estava segurado
+    if let pr = prep, pr.sid == sensor, zNow > 0 {
+      // pelo PROGRESSO do zoom do clique (suave), de onde estava até o alvo
       let u = min(1, max(0, log(zNow / pr.z0) / log(pr.z1 / pr.z0)))
       let k = Float(u * u * (3 - 2 * u))
-      held = SwitchGeometry(s: pr.a.s + (pr.p - pr.a.s) * k, tx: pr.a.tx * (1 - k), ty: pr.a.ty * (1 - k), exact: true)
+      let kk = pr.k0 >= 0.999 ? 1 : min(1, max(0, (k - pr.k0) / (1 - pr.k0)))
+      held = SwitchGeometry(s: pr.a.s + (pr.t.s - pr.a.s) * kk, tx: pr.a.tx + (pr.t.tx - pr.a.tx) * kk, ty: pr.a.ty + (pr.t.ty - pr.a.ty) * kk, exact: true)
       heldSid = sensor
-      if u >= 0.999 { prep = nil }
+      prep = u >= 0.999 ? nil : (pr.a, pr.t, pr.z0, pr.z1, pr.sid, pr.k0, max(pr.k, k))
+      if held.isIdentity { held = SwitchGeometry(exact: true) }
       return Self.clamp(held, half: half)
     }
-    if let pr = prep, pr.sid != sensor { prep = nil }
+    if let pr = prep, pr.sid != sensor, pending == nil { prep = nil }   // (medindo a troca: o plano espera a medida pra continuar)
     if zoomStep > 0, abs(log(zoomStep)) > 1e-5, !held.isIdentity, prep == nil {
       let k = Float(max(0, 1 - abs(log(zoomStep)) / Self.releaseLog))
       held = held.mix(k)
