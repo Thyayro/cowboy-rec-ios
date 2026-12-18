@@ -659,6 +659,54 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
     glideSim("OUT 1→0,5 (começa na troca: rampa de sempre)", 2, 1, tail: false)
     glideSim("OUT 5→1 (principal entra na hora)", 10, 2, tail: false)
     glideSim("IN 0,5→2", 1, 4, tail: false)
+    print("== tela sem atraso: troca enquadrada (0.14.5, LiveLock)")
+    do {
+      var r2 = RNG(s: 4242)
+      let half = Float(0.5 / 1.1)
+      let ultra = ZoomImage.prep(scene.thumb(2, 0, 0, noise: 0.004, &r2))
+      let main = ZoomImage.prep(scene.thumb(2 * 1.045, 0.010, -0.006, noise: 0.004, &r2))       // principal: +4,5% e deslocada
+      let tele = ZoomImage.prep(scene.thumb(2 * 1.045 * 1.06, 0.004, 0.008, noise: 0.004, &r2)) // tele: mais +6% e paralaxe
+      guard let g1 = ZoomImage.switchGeo(ultra, main)?.g, let g2 = ZoomImage.switchGeo(main, tele)?.g, let g13 = ZoomImage.switchGeo(ultra, tele)?.g else { check(false, "medida das trocas simuladas"); return }
+      let ll = LiveLock()
+      ll.switched(from: 1, to: 2, at: 0)
+      check(ll.holding(at: 0.05), "segura o último quadro da ultra enquanto mede a principal")
+      let st1 = ll.resolve(from: 1, to: 2, g: g1, at: 0.06, half: half)
+      check(!ll.holding(at: 0.07), "medida chegou: solta a tela (" + st1 + ")")
+      let h1 = ll.geometry(sensor: 2, zoomStep: 1, half: half)
+      check(abs(h1.s - g1.s) < 0.002 && abs(h1.tx - g1.tx) < 0.002 && abs(h1.ty - g1.ty) < 0.002, String(format: "principal no enquadramento da ultra: %.4f %+.4f %+.4f", h1.s, h1.tx, h1.ty))
+      ll.switched(from: 2, to: 3, at: 0.2)
+      check(ll.resolve(from: 1, to: 2, g: g1, at: 0.21, half: half) == "troca anterior (ignorada)", "medida velha não apaga a troca em andamento")
+      _ = ll.resolve(from: 2, to: 3, g: nil, at: 0.25, half: half)   // (sem medida: volta pra principal abaixo)
+      check(ll.geometry(sensor: 3, zoomStep: 1, half: half).isIdentity, "troca sem medida: lente nova como ela é")
+      // refaz a ultra→principal pro resto do teste
+      ll.reset(); ll.switched(from: 1, to: 2, at: 0.3); _ = ll.resolve(from: 1, to: 2, g: g1, at: 0.32, half: half)
+      check(ll.geometry(sensor: 2, zoomStep: 1, half: half) == h1, "de novo a principal enquadrada")
+      ll.switched(from: 2, to: 3, at: 0.5)
+      _ = ll.resolve(from: 2, to: 3, g: g2, at: 0.55, half: half)
+      let h2 = ll.geometry(sensor: 3, zoomStep: 1, half: half)
+      let err = max(abs(h2.s / g13.s - 1), abs(h2.tx - g13.tx), abs(h2.ty - g13.ty))
+      check(err < 0.006, String(format: "0,5→5 = duas trocas, uma imagem parada: tele composta %.4f %+.4f %+.4f × direta %.4f %+.4f %+.4f (erro %.2f%%)", h2.s, h2.tx, h2.ty, g13.s, g13.tx, g13.ty, err * 100))
+      check(ll.geometry(sensor: 3, zoomStep: 1, half: half) == h2, "zoom parado: segura até o próximo zoom")
+      // próximo zoom (pinça lenta 2%/desenho): solta pelo movimento, sem degrau
+      var prev = h2, maxJump: Float = 0
+      for _ in 0..<40 {
+        let g = ll.geometry(sensor: 3, zoomStep: exp(0.02), half: half)
+        maxJump = max(maxJump, abs(g.s - prev.s), abs(g.tx - prev.tx), abs(g.ty - prev.ty)); prev = g
+      }
+      check(prev.isIdentity, "soltou toda no movimento")
+      check(maxJump < 0.025, String(format: "soltando no movimento: maior passo %.2f%% por desenho", maxJump * 100))
+      // medida que chega tarde = como antes (só o dissolve), nunca pulo atrasado
+      ll.switched(from: 3, to: 2, at: 1.0)
+      check(!ll.holding(at: 1.0 + LiveLock.maxWait + 0.01), "não segura a tela além de \(LiveLock.maxWait) s")
+      _ = ll.resolve(from: 3, to: 2, g: g2, at: 1.0 + LiveLock.maxWait + 0.05, half: half)
+      check(ll.geometry(sensor: 2, zoomStep: 1, half: half).isIdentity, "medida tarde: lente nova como ela é")
+      ll.switched(from: 2, to: 1, at: 2.0)
+      _ = ll.resolve(from: 2, to: 1, g: nil, at: 2.05, half: half)
+      check(ll.geometry(sensor: 1, zoomStep: 1, half: half).isIdentity && !ll.holding(at: 2.06), "sem medida: só o dissolve")
+      // sem borda: dentro da sobra do corte da tela
+      let c = LiveLock.clamp(SwitchGeometry(s: 0.85, tx: 0.08, ty: -0.09, exact: true), half: half)
+      check(c.s >= 2 * half - 1e-5 && abs(c.tx) <= 0.5 * c.s - half + 1e-5 && abs(c.ty) <= 0.5 * c.s - half + 1e-5, String(format: "pulo grande fica dentro da sobra: %.4f %+.4f %+.4f", c.s, c.tx, c.ty))
+    }
     print("TESTE DO ZOOM OK")
   }
 }

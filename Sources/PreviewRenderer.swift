@@ -60,8 +60,11 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   // TROCA ENQUADRADA (0.11.7, ver FrameLock): troca na chegada do zoom = preparo dentro do movimento + lente nova medida quadro a
   // quadro contra a velha (escala e posição) antes da tela e do arquivo
   let frameLock = FrameLock()
+  // TROCA ENQUADRADA NA TELA SEM ATRASO (0.14.5, ver LiveLock): segura a velha até medir a nova, nova no enquadramento da velha,
+  // solta no próximo zoom
+  let liveLock = LiveLock()
   // acc = soma das miniaturas CRUAS dos quadros novos já tentados (a lente nova parada: somar tira ruído, o prep normaliza)
-  private struct FastRetry { let ref: [Float]; let refPTS: Double; let t: Double; let from: Int; let to: Int; let crop: Double; var tries: Int; var acc: [Float] }
+  private struct FastRetry { let ref: [Float]; let refPTS: Double; let t: Double; let from: Int; let to: Int; let crop: Double; var tries: Int; var acc: [Float]; var still = true }
   private var fastRetry: FastRetry?
   private var arrivalBusy = false
   private let arrivalQueue = DispatchQueue(label: "cowboy.preview.arrival", qos: .userInitiated)
@@ -207,7 +210,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     let sid = LensID.of(buffer)
     if calibRec.active { calibRec.feed(buffer, pts: pts, stabilized: false) }
     // estabilização própria da tela (só deslocamento; cega ao zoom) — calculada aqui, antes de mostrar
-    lock.lock(); let fr = frozen; eis.margin = max(0.01, min(0.035, (crop - 1) / 2 - 0.006)); lock.unlock()
+    let lockUsed = lightPreview ? liveLock.used : 0
+    lock.lock(); let fr = frozen; eis.margin = max(0.005, min(0.035, (crop - 1) / 2 - 0.006) - lockUsed); lock.unlock()
     if fr { return }
     // durante o zoom a imagem muda de tamanho: a medida de tremor erraria e depois "voltaria" — segura enquanto o zoom anda
     lock.lock(); let zooming = CACurrentMediaTime() - lastZoomMove < 0.2
@@ -236,14 +240,17 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       let zPrev = zoomAt(pf.pts + Self.contentLead) ?? 0
       switchStep = zHistFast > 0 && zPrev > 0 ? zHistFast / zPrev : 1
       still = abs(log(switchStep)) < 0.012
-      if still && !switchBusy { switchBusy = true; switchJob = true }
+      if (still || (lightPreview && LiveLock.on)) && !switchBusy { switchBusy = true; switchJob = true }
     }
     let cropNow = crop; lock.unlock()
     if lensNamed == "tele" { UserDefaults.standard.set(sid, forKey: "sidTele") }
     expectFrame(pts: pts, sid: sid)
     if let pf = prevFast, pf.id != sid, pf.id != 0, sid != 0 {
       lensColorSwitch(pf.buffer, buffer, pts: pts)   // cor/luz: em TODA troca (parado ou andando)
-      if switchJob { measureFastSwitch(pf.buffer, buffer, pts: pts, from: pf.id, to: sid, crop: cropNow, step: switchStep, refPTS: pf.pts) }
+      if switchJob {
+        if lightPreview { liveLock.switched(from: pf.id, to: sid, at: CACurrentMediaTime()) }
+        measureFastSwitch(pf.buffer, buffer, pts: pts, from: pf.id, to: sid, crop: cropNow, step: switchStep, refPTS: pf.pts, still: still)
+      }
       else { onSwitch?(["etapa": "rapida", "de": "\(pf.id)", "para": "\(sid)", "medido": still ? "ocupado" : "zoom andando (o movimento esconde)"]) }
     }
     if let r = retryLost { switchQueue.async { self.finishFastSwitch(nil, r, step: 1, why: "lente mudou de novo", releaseBusy: false) } }
@@ -286,16 +293,16 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   }
   // troca vista na saída rápida (zoom parado): mede o pulo entre o último quadro da lente velha e o 1º da nova e avisa a
   // tela/arquivo ~0,45 s antes de o quadro estabilizado da nova chegar
-  private func measureFastSwitch(_ a: CVPixelBuffer, _ b: CVPixelBuffer, pts: Double, from: Int, to: Int, crop: Double, step: Double = 1, refPTS: Double) {
+  private func measureFastSwitch(_ a: CVPixelBuffer, _ b: CVPixelBuffer, pts: Double, from: Int, to: Int, crop: Double, step: Double = 1, refPTS: Double, still: Bool = true) {
     switchQueue.async {
       guard let ta = ZoomImage.thumb(a), let tb = ZoomImage.thumb(b) else {
-        self.finishFastSwitch(nil, FastRetry(ref: [], refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: []), step: step, why: "sem miniatura"); return
+        self.finishFastSwitch(nil, FastRetry(ref: [], refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: [], still: still), step: step, why: "sem miniatura"); return
       }
       let ref = ZoomImage.prep(ta)
       var m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb))
       // só o pulo da LENTE: o quadro novo também está `step` mais perto pelo próprio zoom (a ampliação k cuida disso)
       m = m.map { (SwitchGeometry(s: $0.g.s * Float(step), tx: $0.g.tx, ty: $0.g.ty, exact: true), $0.conf, $0.gain) }
-      let r = FastRetry(ref: ref, refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: tb)
+      let r = FastRetry(ref: ref, refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: tb, still: still)
       // 0.11.7: no aparelho (19/10, 0.11.6) a medida da rápida deu "não deu" nas trocas do clique — tenta nos próximos quadros da
       // lente nova (até 6 ≈ 0,1 s; ainda ~0,4 s antes de a tela mostrar o zoom)
       if m == nil && FrameLock.on { self.lock.lock(); self.fastRetry = r; self.switchBusy = false; self.lock.unlock(); return }
@@ -304,6 +311,16 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   }
   private func finishFastSwitch(_ m: (g: SwitchGeometry, conf: Float, gain: Float)?, _ r: FastRetry, step: Double, why: String?, releaseBusy: Bool = true) {
     let pts = r.t, from = r.from, to = r.to
+    var telaLive: String?
+    if lightPreview { telaLive = liveLock.resolve(from: from, to: to, g: m?.g, at: CACurrentMediaTime(), half: Float(0.5 / max(1, r.crop))) }
+    if !r.still {
+      var info: [String: String] = ["etapa": "rapida", "de": "\(from)", "para": "\(to)", "passo": String(format: "%.4f", step), "tentativas": "\(r.tries)",
+        "medido": m.map { Self.geoText($0.g) + String(format: " conf %.2f", $0.conf) } ?? ("não deu" + (why.map { " (\($0))" } ?? "")), "enquadrada": "zoom andando (só a tela sem atraso)"]
+      if let telaLive { info["tela"] = telaLive }
+      onSwitch?(info)
+      if releaseBusy { lock.lock(); switchBusy = false; lock.unlock() }
+      return
+    }
     // previsão pro quadro estabilizado: escala × razão aprendida deste par (o corte da estabilização pode mudar com a lente),
     // deslocamento × corte (o estabilizado mostra 1/corte do quadro rápido); sem medida: o que este par costuma fazer
     var pred: SwitchGeometry?
@@ -322,6 +339,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       "medido": m.map { Self.geoText($0.g) + String(format: " conf %.2f", $0.conf) } ?? ("não deu" + (why.map { " (\($0))" } ?? "")), "enquadrada": status]
     if let pred { info["previsto"] = Self.geoText(pred) }
     if let lpred, m == nil { info["memoria"] = Self.geoText(lpred) }
+    if let telaLive { info["tela"] = telaLive }
     onSwitch?(info)
     if releaseBusy { lock.lock(); switchBusy = false; lock.unlock() }
   }
@@ -545,7 +563,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if first { onCrop?(value) }
   }
   // troca de câmera/formato: a tela segura o último quadro (sem piscar deitado) até chegarem quadros da configuração nova
-  func freeze() { lock.lock(); frozen = true; pending = nil; prevShown = nil; xfade = nil; prevLive = nil; liveXfade = nil; fastBuffer = nil; lastFast = nil; lastStab = nil; arrival.reset(); frameLock.reset(); fastRetry = nil; eis.reset(); fastCorr = (0, 0); shownK.removeAll(); lock.unlock(); zoomTrack.reset(); switchHider.reset() }
+  func freeze() { liveLock.reset(); lock.lock(); frozen = true; pending = nil; prevShown = nil; xfade = nil; prevLive = nil; liveXfade = nil; fastBuffer = nil; lastFast = nil; lastStab = nil; arrival.reset(); frameLock.reset(); fastRetry = nil; eis.reset(); fastCorr = (0, 0); shownK.removeAll(); lock.unlock(); zoomTrack.reset(); switchHider.reset() }
   func thaw(drop: Int = 4) { lock.lock(); frozen = false; dropFrames = drop; zoomHistory.removeAll(); cropSamples.removeAll(); cropFrozen = false; crop = 1.06; shownCrop = 0; nextCalib = 0; calibFast = nil; calibBusy = false; lock.unlock() }
   private func zoomAt(_ t: Double) -> Double? {
     guard let first = zoomHistory.first else { return nil }
@@ -598,6 +616,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     let fast = fastBuffer, zFast = fastPTS.flatMap { zoomAt($0) }, cropNow = shownCrop
     if let a = zoomHistory.dropLast().last, let b = zoomHistory.last, abs(a.1 - b.1) > 0.0005 { lastZoomMove = now }
     let zoomMovedNow = lastZoomMove == now
+    var zStepDraw = 1.0
+    if let a = zoomHistory.dropLast().last, let b = zoomHistory.last, a.1 > 0, b.1 > 0 { zStepDraw = b.1 / a.1 }
     let live = lightPreview && fast != nil
     let corrNow = fastCorr
     let liveFrame: CVPixelBuffer? = live && fastFresh ? fast : nil
@@ -616,9 +636,13 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       : ((rawScreen || blurHot || pressure >= 2) && now - lastZoomMove > 1.0 && xfade == nil ? 30 : 60)   // 0.13.6: tela leve parada = 30
     if wantFPS != shownFPS { shownFPS = wantFPS; view.preferredFramesPerSecond = wantFPS; Diag.step("screen-fps", ["qps": wantFPS], send: false) }
     if live {
+      // 0.14.5: troca enquadrada (LiveLock) — sempre atualizada (solta pelo movimento mesmo sem quadro novo); medindo a lente nova,
+      // a tela fica no último quadro da velha
+      let liveGeo = liveLock.geometry(sensor: liveSid, zoomStep: zStepDraw, half: Float(0.5 / max(1, cropNow)))
+      if liveLock.holding(at: now) { return }
       guard let liveFrame else { return }
       drawLive(view, liveFrame, crop: cropNow, cube: cube, size: size, orient: orient, mirror: mirror, match: lensMatch?.correction(at: livePTS ?? now, lens: LensID.name(liveFrame)) ?? .identity,
-        geo: .identity, shake: corrNow, pts: livePTS, sid: liveSid, now: now)   // 0.14.1: sem o alinhador antigo (empurrava ~3% + ampliava na troca)
+        geo: liveGeo, shake: corrNow, pts: livePTS, sid: liveSid, now: now)   // 0.14.1: sem o alinhador antigo; 0.14.5: troca medida contra a velha
       return
     }
     // troca de lente (0.8.0): preparo/saída sem pulo; ida-e-volta rápida = a tela segura o quadro anterior
@@ -721,6 +745,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       if a >= 1 || a < 0 { liveXfade = nil } else { image = x.image.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: image, kCIInputTimeKey: a * a * (3 - 2 * a)]) }
     }
     prevLive = (fresh, sid)
+    if tap.active { tap.offer(image, size: target, context: context, at: now, pts: pts ?? 0, k: 1, kOld: 1, g: Double(geo.s), gx: Double(geo.tx), gy: Double(geo.ty), z: zoomNow?() ?? 0, lens: LensID.name(buffer) ?? "", focus: focusProbe?() ?? "") }
     let destination = CIRenderDestination(width: Int(target.width), height: Int(target.height), pixelFormat: view.colorPixelFormat, commandBuffer: commandBuffer) { drawable.texture }
     destination.isFlipped = true
     _ = try? context.startTask(toRender: image, to: destination)

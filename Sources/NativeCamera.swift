@@ -741,7 +741,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         self.setFrameLag(ZoomLag.load()); self.zoomBoundaries = bounds
         // aprendizado em segundo plano DESLIGADO (0.7.7): no aparelho os pares tinham saltos de 8–28% que nenhum modelo de
         // atraso explica (trocas de lente); só gastava processador. Primeiro: ver o que a tela mostra.
-        self.renderer.tap.allowed = { [weak self] in guard let self else { return false }; return !self.recording && !self.renderer.lightPreview }
+        self.renderer.tap.allowed = { [weak self] in guard let self else { return false }; return !self.recording }   // 0.14.5: também na tela sem atraso
         self.renderer.tap.onClip = { data in Diag.postClip(data) }
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
