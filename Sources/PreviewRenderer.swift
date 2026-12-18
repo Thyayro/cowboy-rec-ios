@@ -242,7 +242,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       let zPrev = zoomAt(pf.pts + Self.contentLead) ?? 0
       switchStep = zHistFast > 0 && zPrev > 0 ? zHistFast / zPrev : 1
       still = abs(log(switchStep)) < 0.012
-      if (still || (lightPreview && LiveLock.on)) && !switchBusy { switchBusy = true; switchJob = true }
+      if still && !switchBusy { switchBusy = true; switchJob = true }   // 0.14.6: andando = o movimento esconde (medir ali congelava a tela e errava 10%)
     }
     let cropNow = crop; lock.unlock()
     if lensNamed == "tele" { UserDefaults.standard.set(sid, forKey: "sidTele") }
@@ -302,6 +302,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       }
       let ref = ZoomImage.prep(ta)
       var m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb))
+      // 0.14.6: sem previsão não deu (no aparelho 18/12: "BORDA" com conf ~0) → busca em volta da escala que este par costuma dar
+      if m == nil, let gp = LockMemory.pred(from: from, to: to) ?? SwitchMemory.scale(from: from, to: to).map({ SwitchGeometry(s: $0, tx: 0, ty: 0, exact: true) }) {
+        m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb), around: SwitchGeometry(s: gp.s / Float(step), tx: 0, ty: 0, exact: true), minConf: 0.03)
+      }
       // só o pulo da LENTE: o quadro novo também está `step` mais perto pelo próprio zoom (a ampliação k cuida disso)
       m = m.map { (SwitchGeometry(s: $0.g.s * Float(step), tx: $0.g.tx, ty: $0.g.ty, exact: true), $0.conf, $0.gain) }
       let r = FastRetry(ref: ref, refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: tb, still: still)

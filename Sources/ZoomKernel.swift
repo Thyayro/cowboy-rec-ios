@@ -1231,10 +1231,22 @@ struct GlideCurve {
     let s2 = s * s, s3 = s2 * s
     return (2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * T * m0 + (-2 * s3 + 3 * s2) * p1 + (s3 - s2) * T * m1
   }
+  // 0.14.6 VELOCIDADE CONSTANTE (18/12, operador: "velocidade não linear"; medido 0.14.5: 0,5→5 = 1→5,7× em 160 ms e cauda de
+  // 380 ms até 10× = corre e freia): mesma duração total (a lente de destino continua tendo tempo de acordar), mas em ritmo
+  // CONSTANTE no log do zoom, só com rampa curta de saída e chegada (trapézio de velocidade). Ida e volta iguais.
+  static var constantSpeed = true
+  static let rampFrac = 0.18
+  static func trapezoid(_ u: Double) -> Double {
+    let r = rampFrac, u = min(1, max(0, u))
+    if u < r { return u * u / (2 * r * (1 - r)) }
+    if u > 1 - r { return 1 - (1 - u) * (1 - u) / (2 * r * (1 - r)) }
+    return (u - r / 2) / (1 - r)
+  }
   // zoom (bruto) no tempo t desde o começo do deslizamento
   func z(at t: Double) -> Double {
     if t <= 0 { return exp(x0) }
     if t >= total { return exp(x1) }
+    if Self.constantSpeed { return exp(x0 + (x1 - x0) * Self.trapezoid(t / total)) }
     if tb == 0 { let k = t / ta; return exp(x0 + (x1 - x0) * k * k * (3 - 2 * k)) }
     if t < ta { return exp(Self.hermite(x0, xa, 0, vj, ta, t / ta)) }
     return exp(Self.hermite(xa, x1, vj, 0, tb, (t - ta) / tb))
@@ -1261,7 +1273,7 @@ struct GlideCurve {
 // Sem borda: a geometria fica dentro da sobra do corte da tela (a tela mostra 1/corte do quadro rápido).
 final class LiveLock: @unchecked Sendable {
   static var on = true
-  static let maxWait = 0.22        // s segurando o último quadro da lente velha (medida + até 6 tentativas a 30 qps)
+  static let maxWait = 0.07        // s segurando o último quadro da lente velha (0.14.6: era 0,22 = tela congelada visível; ~2 quadros a 30 qps)
   static let releaseLog = 0.12     // ln do zoom pra soltar tudo (clique 0,5→5 = ln 10 ≈ 2,3: solta no começo do movimento)
   private let lock = NSLock()
   private var held = SwitchGeometry(exact: true)
