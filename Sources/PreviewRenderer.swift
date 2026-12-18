@@ -211,7 +211,9 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if calibRec.active { calibRec.feed(buffer, pts: pts, stabilized: false) }
     // estabilização própria da tela (só deslocamento; cega ao zoom) — calculada aqui, antes de mostrar
     let lockUsed = lightPreview ? liveLock.used : 0
-    lock.lock(); let fr = frozen; eis.margin = max(0.005, min(0.035, (crop - 1) / 2 - 0.006) - lockUsed); lock.unlock()
+    lock.lock(); let fr = frozen
+    let eisBase: Double = min(0.035, (crop - 1) / 2 - 0.006)
+    eis.margin = max(0.005, eisBase - Double(lockUsed)); lock.unlock()
     if fr { return }
     // durante o zoom a imagem muda de tamanho: a medida de tremor erraria e depois "voltaria" — segura enquanto o zoom anda
     lock.lock(); let zooming = CACurrentMediaTime() - lastZoomMove < 0.2
