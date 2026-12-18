@@ -688,7 +688,7 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       ll.switched(from: 2, to: 3, at: 0.2)
       check(ll.resolve(from: 1, to: 2, g: g1, at: 0.21, half: half) == "troca anterior (ignorada)", "medida velha não apaga a troca em andamento")
       _ = ll.resolve(from: 2, to: 3, g: nil, at: 0.22, half: half)   // (sem medida: volta pra principal abaixo)
-      check(ll.geometry(sensor: 3, zoomStep: 1, half: half).isIdentity, "troca sem medida: lente nova como ela é")
+      check(abs(ll.geometry(sensor: 3, zoomStep: 1, half: half).s - h1.s) < 1e-4, "troca sem medida: mantém a escala segurada (sem pulo a mais que o do iPhone)")
       // refaz a ultra→principal pro resto do teste
       ll.reset(); ll.switched(from: 1, to: 2, at: 0.3); _ = ll.resolve(from: 1, to: 2, g: g1, at: 0.32, half: half)
       check(ll.geometry(sensor: 2, zoomStep: 1, half: half) == h1, "de novo a principal enquadrada")
@@ -717,6 +717,42 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       // sem borda: dentro da sobra do corte da tela
       let c = LiveLock.clamp(SwitchGeometry(s: 0.85, tx: 0.08, ty: -0.09, exact: true), half: half)
       check(c.s >= 2 * half - 1e-5 && abs(c.tx) <= 0.5 * c.s - half + 1e-5 && abs(c.ty) <= 0.5 * c.s - half + 1e-5, String(format: "pulo grande fica dentro da sobra: %.4f %+.4f %+.4f", c.s, c.tx, c.ty))
+    }
+    print("== tela sem atraso: preparo no clique (0.14.8, paralaxe de perto)")
+    do {
+      var r3 = RNG(s: 777)
+      let half = Float(0.5 / 1.1)
+      // medido 18/12 16:52: a principal entra ~12% maior e ~5% deslocada (objeto a poucos cm)
+      let ultra = ZoomImage.prep(scene.thumb(2, 0, 0, noise: 0.004, &r3))
+      let main = ZoomImage.prep(scene.thumb(2 * 1.13, 0.022, -0.018, noise: 0.004, &r3))
+      print(ZoomImage.switchGeo(ultra, main) == nil ? "     busca antiga: não alcança" : "     busca antiga: mediu")
+      guard let gw = ZoomImage.switchGeo(ultra, main, minConf: 0.05, wide: true)?.g else { check(false, "busca larga mede o pulo de perto"); return }
+      print(String(format: "OK   busca larga: %.4f %+.4f %+.4f", gw.s, gw.tx, gw.ty))
+      check(ZoomImage.switchGeo(ultra, main, around: gw, minConf: 0.03) != nil, "em volta do lembrado mede de novo (rápido)")
+      LiveLock.remember(from: 11, to: 12, g: gw, up: true, at: 100)
+      let p = LiveLock.prepFor(gw, half: half)
+      let ll = LiveLock()
+      _ = ll.geometry(sensor: 11, zoomStep: 1, half: half)
+      let st = ll.plan(sid: 11, z0: 1, z1: 10, half: half, at: 101)
+      check(st.hasPrefix("preparo"), "clique pro mesmo lado prepara: " + st)
+      var prevS: Float = 1, mono = true
+      for i in 1...30 { let z = exp(log(10.0) * Double(i) / 30); let g = ll.geometry(sensor: 11, zoomStep: exp(log(10.0) / 30), half: half, zNow: z); if g.s < prevS - 1e-6 { mono = false }; prevS = g.s }
+      check(mono && abs(prevS - p) < 1e-3, String(format: "preparo cresce junto com o zoom até %.3f", p))
+      ll.switched(from: 11, to: 12, at: 102)
+      let rs = ll.resolve(from: 11, to: 12, g: gw, at: 102.01, half: half)
+      let gN = ll.geometry(sensor: 12, zoomStep: 1, half: half)
+      let want = SwitchPlan.compose(SwitchGeometry(s: p, tx: 0, ty: 0, exact: true), gw)
+      let err = max(abs(gN.s / want.s - 1), abs(gN.tx - want.tx), abs(gN.ty - want.ty))
+      check(err < 0.002, String(format: "lente nova entra no enquadramento da velha preparada, sem limite (erro %.2f%%) — ", err * 100) + rs)
+      check(gN.s * 0.5 - max(abs(gN.tx), abs(gN.ty)) >= half - 1e-4, "sem borda")
+      // falha na medida: mantém o preparo (só o pulo do próprio iPhone, nada a mais)
+      let l2 = LiveLock(); _ = l2.geometry(sensor: 11, zoomStep: 1, half: half)
+      _ = l2.plan(sid: 11, z0: 1, z1: 10, half: half, at: 101); _ = l2.geometry(sensor: 11, zoomStep: 1.1, half: half, zNow: 10)
+      l2.switched(from: 11, to: 12, at: 102); _ = l2.resolve(from: 11, to: 12, g: nil, at: 102.01, half: half)
+      check(abs(l2.geometry(sensor: 12, zoomStep: 1, half: half).s - p) < 1e-3, "medida falhou: lente nova com o mesmo preparo")
+      // sem troca lembrada pro outro lado: não prepara
+      check(!LiveLock().plan(sid: 12, z0: 10, z1: 1, half: half, at: 103).hasPrefix("preparo"), "sentido sem troca lembrada não prepara")
+      check(LiveLock.memory(from: 11, to: 12, at: 100 + LiveLock.memAge + 1) == nil, "pulo lembrado vence (muda com a distância)")
     }
     print("TESTE DO ZOOM OK")
   }
