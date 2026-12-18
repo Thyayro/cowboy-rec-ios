@@ -319,7 +319,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       var m: (g: SwitchGeometry, conf: Float, gain: Float)?
       // 0.14.8: 1º em volta do pulo que este par deu na troca anterior (÷ o passo do zoom) — rápido, cabe na espera da tela
       if let mm = LiveLock.memory(from: from, to: to, at: now0) {
-        m = ZoomImage.switchGeo(ref, img, around: SwitchGeometry(s: mm.s / Float(step), tx: mm.tx, ty: mm.ty, exact: true), minConf: 0.03)
+        // 0.14.9: janela ±6 pontos e ±6% (no aparelho o pulo variou 3 pontos de uma troca pra outra e caía na busca larga, lenta)
+        m = ZoomImage.switchGeo(ref, img, around: SwitchGeometry(s: mm.s / Float(step), tx: mm.tx, ty: mm.ty, exact: true), minConf: 0.03, aroundR: 6, aroundS: 1.06)
       }
       if m == nil && still { m = ZoomImage.switchGeo(ref, img) }
       // busca LARGA (paralaxe de perto: até ~25% e ~16%): lenta — se chegar tarde pra tela, fica lembrada pra próxima troca

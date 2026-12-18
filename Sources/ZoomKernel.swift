@@ -503,14 +503,14 @@ extension ZoomImage {
     guard let r = switchGeo(ref, img, minConf: -.infinity, allowEdge: true) else { return "sem textura" }
     return String(format: "melhor %.4f %+.4f %+.4f conf %.3f%@", r.g.s, r.g.tx, r.g.ty, r.conf, switchGeo(ref, img, minConf: -.infinity) == nil ? " BORDA" : "")
   }
-  static func switchGeo(_ ref: [Float], _ img: [Float], around: SwitchGeometry? = nil, minConf: Float = 0.04, allowEdge: Bool = false, wide: Bool = false) -> (g: SwitchGeometry, conf: Float, gain: Float)? {
+  static func switchGeo(_ ref: [Float], _ img: [Float], around: SwitchGeometry? = nil, minConf: Float = 0.04, allowEdge: Bool = false, wide: Bool = false, aroundR: Int = 3, aroundS: Float = 1.04) -> (g: SwitchGeometry, conf: Float, gain: Float)? {
     let W = Float(w), H = Float(h)
     var best = (s: Float(1), dx: Float(0), dy: Float(0), e: Float.infinity)
     func t1(_ s: Float, _ dx: Float, _ dy: Float, _ step: Int) {
       let e = cost(ref, img, s, dx / W, dy / H, step: step); if e < best.e { best = (s, dx, dy, e) }
     }
     let sLo: Float, sHi: Float, cx: Float, cy: Float, rx: Int, ry: Int
-    if let a = around { sLo = a.s / 1.04; sHi = a.s * 1.04; cx = (a.tx * W).rounded(); cy = (a.ty * H).rounded(); rx = 3; ry = 3 }
+    if let a = around { sLo = a.s / aroundS; sHi = a.s * aroundS; cx = (a.tx * W).rounded(); cy = (a.ty * H).rounded(); rx = aroundR; ry = aroundR }
     else if wide { sLo = 0.72; sHi = 1.3; cx = 0; cy = 0; rx = 16; ry = 12 }   // 0.14.8: paralaxe de perto (12% e 5% medidos)
     else { sLo = 0.86; sHi = 1.18; cx = 0; cy = 0; rx = 8; ry = 6 }
     var s = sLo
@@ -1290,7 +1290,8 @@ final class LiveLock: @unchecked Sendable {
   private let lock = NSLock()
   private var held = SwitchGeometry(exact: true)
   private var heldSid = 0
-  private var pending: (from: Int, to: Int, t0: Double)?
+  private var pending: (from: Int, to: Int, t0: Double, wait: Double)?
+  static let expectedWait = 0.1   // 0.14.9: troca esperada (preparo/lembrado) — no aparelho a medida chegou tarde pros 35 ms
   private var prep: (a: SwitchGeometry, p: Float, z0: Double, z1: Double, sid: Int, done: Bool)?
   func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; pending = nil; prep = nil; lock.unlock() }
   // ---- memória da sessão: pulo da lente (nova → velha, quadro rápido) por par e sentido do zoom
@@ -1340,7 +1341,9 @@ final class LiveLock: @unchecked Sendable {
   // a saída rápida viu a troca e vai medir: a tela segura o último quadro da lente velha
   func switched(from: Int, to: Int, at t: Double) {
     guard Self.on else { return }
-    lock.lock(); pending = (from, to, t); lock.unlock()
+    lock.lock(); defer { lock.unlock() }
+    let expected = prep != nil || Self.memory(from: from, to: to, at: t) != nil || (heldSid == from && held.s > 1.001)
+    pending = (from, to, t, expected ? Self.expectedWait : Self.maxWait)
   }
   // medida da troca (g = lente NOVA → enquadramento da VELHA, no quadro rápido, só o pulo da lente). Devolve o que fez (diag)
   @discardableResult func resolve(from: Int, to: Int, g: SwitchGeometry?, at t: Double, half: Float) -> String {
@@ -1349,7 +1352,7 @@ final class LiveLock: @unchecked Sendable {
     // medida de uma troca anterior chegando depois de outra começar: não mexe na que está em andamento
     if let p = pending, p.from != from || p.to != to { return "troca anterior (ignorada)" }
     let base = heldSid == from ? held : SwitchGeometry(exact: true)
-    let late = pending.map { t - $0.t0 > Self.maxWait } ?? true
+    let late = pending.map { t - $0.t0 > $0.wait } ?? true
     pending = nil
     heldSid = to
     if let pr = prep, pr.sid == from { prep = nil }   // o resto do movimento (se houver) solta
@@ -1365,7 +1368,7 @@ final class LiveLock: @unchecked Sendable {
   func holding(at t: Double) -> Bool {
     lock.lock(); defer { lock.unlock() }
     guard let p = pending else { return false }
-    return t - p.t0 <= Self.maxWait
+    return t - p.t0 <= p.wait
   }
   // geometria do quadro rápido da lente `sensor` agora; zoomStep = zoom pedido agora ÷ o do desenho anterior (solta pelo movimento);
   // zNow = zoom pedido agora (progresso do preparo do clique)

@@ -729,6 +729,8 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       guard let gw = ZoomImage.switchGeo(ultra, main, minConf: 0.05, wide: true)?.g else { check(false, "busca larga mede o pulo de perto"); return }
       print(String(format: "OK   busca larga: %.4f %+.4f %+.4f", gw.s, gw.tx, gw.ty))
       check(ZoomImage.switchGeo(ultra, main, around: gw, minConf: 0.03) != nil, "em volta do lembrado mede de novo (rápido)")
+      let off = SwitchGeometry(s: gw.s * 1.03, tx: gw.tx + 4.0 / 96, ty: gw.ty - 3.0 / 54, exact: true)
+      check(ZoomImage.switchGeo(ultra, main, around: off, minConf: 0.03, aroundR: 6, aroundS: 1.06) != nil, "lembrado 4 pontos e 3% fora: a janela maior ainda mede")
       LiveLock.remember(from: 11, to: 12, g: gw, up: true, at: 100)
       let p = LiveLock.prepFor(gw, half: half)
       let ll = LiveLock()
@@ -739,7 +741,8 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       for i in 1...30 { let z = exp(log(10.0) * Double(i) / 30); let g = ll.geometry(sensor: 11, zoomStep: exp(log(10.0) / 30), half: half, zNow: z); if g.s < prevS - 1e-6 { mono = false }; prevS = g.s }
       check(mono && abs(prevS - p) < 1e-3, String(format: "preparo cresce junto com o zoom até %.3f", p))
       ll.switched(from: 11, to: 12, at: 102)
-      let rs = ll.resolve(from: 11, to: 12, g: gw, at: 102.01, half: half)
+      check(ll.holding(at: 102.08), "troca esperada: espera a medida até \(LiveLock.expectedWait) s")
+      let rs = ll.resolve(from: 11, to: 12, g: gw, at: 102.08, half: half)
       let gN = ll.geometry(sensor: 12, zoomStep: 1, half: half)
       let want = SwitchPlan.compose(SwitchGeometry(s: p, tx: 0, ty: 0, exact: true), gw)
       let err = max(abs(gN.s / want.s - 1), abs(gN.tx - want.tx), abs(gN.ty - want.ty))
