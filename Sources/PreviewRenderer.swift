@@ -242,7 +242,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       let zPrev = zoomAt(pf.pts + Self.contentLead) ?? 0
       switchStep = zHistFast > 0 && zPrev > 0 ? zHistFast / zPrev : 1
       still = abs(log(switchStep)) < 0.012
-      if still && !switchBusy { switchBusy = true; switchJob = true }   // 0.14.6: andando = o movimento esconde (medir ali congelava a tela e errava 10%)
+      // 0.14.6: tela sem atraso também mede a troca com o zoom andando (no clique o iPhone troca NA CHEGADA, ainda na rampa final),
+      // mas guiada pelo passo do zoom (sem guia dava BORDA/10% errado) e segurando no máximo 2 quadros
+      let liveMove = lightPreview && LiveLock.on && abs(log(switchStep)) < 0.35
+      if (still || liveMove) && !switchBusy { switchBusy = true; switchJob = true }
     }
     let cropNow = crop; lock.unlock()
     if lensNamed == "tele" { UserDefaults.standard.set(sid, forKey: "sidTele") }
@@ -301,17 +304,17 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         self.finishFastSwitch(nil, FastRetry(ref: [], refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: [], still: still), step: step, why: "sem miniatura"); return
       }
       let ref = ZoomImage.prep(ta)
-      var m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb))
+      let guessS: Float = LockMemory.pred(from: from, to: to)?.s ?? SwitchMemory.scale(from: from, to: to) ?? 1
+      // andando: só em volta do pulo esperado ÷ o passo do zoom (a busca livre não alcança passo de 14–25% por quadro)
+      var m = still ? ZoomImage.switchGeo(ref, ZoomImage.prep(tb)) : ZoomImage.switchGeo(ref, ZoomImage.prep(tb), around: SwitchGeometry(s: guessS / Float(step), tx: 0, ty: 0, exact: true), minConf: 0.05)
       // 0.14.6: sem previsão não deu (no aparelho 18/12: "BORDA" com conf ~0) → busca em volta da escala que este par costuma dar
-      if m == nil, let gp = LockMemory.pred(from: from, to: to) ?? SwitchMemory.scale(from: from, to: to).map({ SwitchGeometry(s: $0, tx: 0, ty: 0, exact: true) }) {
-        m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb), around: SwitchGeometry(s: gp.s / Float(step), tx: 0, ty: 0, exact: true), minConf: 0.03)
-      }
+      if m == nil && still { m = ZoomImage.switchGeo(ref, ZoomImage.prep(tb), around: SwitchGeometry(s: guessS / Float(step), tx: 0, ty: 0, exact: true), minConf: 0.03) }
       // só o pulo da LENTE: o quadro novo também está `step` mais perto pelo próprio zoom (a ampliação k cuida disso)
       m = m.map { (SwitchGeometry(s: $0.g.s * Float(step), tx: $0.g.tx, ty: $0.g.ty, exact: true), $0.conf, $0.gain) }
       let r = FastRetry(ref: ref, refPTS: refPTS, t: pts, from: from, to: to, crop: crop, tries: 1, acc: tb, still: still)
       // 0.11.7: no aparelho (19/10, 0.11.6) a medida da rápida deu "não deu" nas trocas do clique — tenta nos próximos quadros da
       // lente nova (até 6 ≈ 0,1 s; ainda ~0,4 s antes de a tela mostrar o zoom)
-      if m == nil && FrameLock.on { self.lock.lock(); self.fastRetry = r; self.switchBusy = false; self.lock.unlock(); return }
+      if m == nil && FrameLock.on && still { self.lock.lock(); self.fastRetry = r; self.switchBusy = false; self.lock.unlock(); return }
       self.finishFastSwitch(m, r, step: step, why: nil)
     }
   }
