@@ -665,8 +665,17 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       let half = Float(0.5 / 1.1)
       let ultra = ZoomImage.prep(scene.thumb(2, 0, 0, noise: 0.004, &r2))
       let main = ZoomImage.prep(scene.thumb(2 * 1.045, 0.010, -0.006, noise: 0.004, &r2))       // principal: +4,5% e deslocada
-      let tele = ZoomImage.prep(scene.thumb(2 * 1.045 * 1.06, 0.004, 0.008, noise: 0.004, &r2)) // tele: mais +6% e paralaxe
-      guard let g1 = ZoomImage.switchGeo(ultra, main)?.g, let g2 = ZoomImage.switchGeo(main, tele)?.g, let g13 = ZoomImage.switchGeo(ultra, tele)?.g else { check(false, "medida das trocas simuladas"); return }
+      let tele = ZoomImage.prep(scene.thumb(2 * 1.045 * 1.03, 0.006, 0.004, noise: 0.004, &r2)) // tele: mais +3% e paralaxe
+      let teleBig = ZoomImage.prep(scene.thumb(2 * 1.045 * 1.06, 0.004, 0.008, noise: 0.004, &r2)) // +6%: soma passa da sobra
+      guard let g1 = ZoomImage.switchGeo(ultra, main)?.g, let g2 = ZoomImage.switchGeo(main, tele)?.g, let g13 = ZoomImage.switchGeo(ultra, tele)?.g,
+        let g2b = ZoomImage.switchGeo(main, teleBig)?.g, let g13b = ZoomImage.switchGeo(ultra, teleBig)?.g else { check(false, "medida das trocas simuladas"); return }
+      do {   // soma das duas trocas além da sobra do corte: limitada (sem borda), sobra bem menor que o pulo inteiro
+        let lb = LiveLock(); lb.switched(from: 1, to: 2, at: 0); _ = lb.resolve(from: 1, to: 2, g: g1, at: 0.05, half: half)
+        lb.switched(from: 2, to: 3, at: 0.5); _ = lb.resolve(from: 2, to: 3, g: g2b, at: 0.55, half: half)
+        let hb = lb.geometry(sensor: 3, zoomStep: 1, half: half)
+        let errB = max(abs(hb.s / g13b.s - 1), abs(hb.tx - g13b.tx), abs(hb.ty - g13b.ty)), raw = max(abs(1 - g13b.s), abs(g13b.tx), abs(g13b.ty))
+        check(hb.s >= 2 * half - 1e-5 && errB < raw * 0.4, String(format: "0,5→5 além da sobra (%.4f %+.4f %+.4f): limitada a %.4f %+.4f %+.4f, sobra %.2f%% (sem: %.2f%%)", g13b.s, g13b.tx, g13b.ty, hb.s, hb.tx, hb.ty, errB * 100, raw * 100))
+      }
       let ll = LiveLock()
       ll.switched(from: 1, to: 2, at: 0)
       check(ll.holding(at: 0.05), "segura o último quadro da ultra enquanto mede a principal")
