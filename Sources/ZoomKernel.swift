@@ -1287,6 +1287,23 @@ final class LiveLock: @unchecked Sendable {
   static let releaseLog = 0.35     // ln do zoom pra soltar (pinça; o clique solta pelo progresso dele)
   static let maxPrep: Float = 1.35   // 0.14.10: 14,5% de lado medido de perto (1,25 deixava 4,4% sem corrigir)
   static let memAge = 900.0        // s: pulo lembrado vale 15 min (muda com a distância do objeto)
+  // 0.14.11 (18/12 21:11, trecho medido): troca com o zoom PARADO (chegada/fim da volta) — a tela segura a velha até 0,12 s pra
+  // medida (Vision) chegar; parado, segurar 3 quadros não aparece. No meio do zoom continua ≤ 35 ms (segurar = engasgo).
+  static let parkedWait = 0.12
+  // 0.14.11 CAUDA DO ZOOM-OUT: medido 21:11 — no 5→0,5 a principal fica parada em ~2,4× (não mostra menos que a troca 2,0) e a
+  // ultra entra em 1× com DISSOLVE: a escala pulava ~2,4× num fade ("comendo escala no zoom out"). Lente nova que precisa ser
+  // AMPLIADA além de 1,25× pra ficar igual à velha = a tela estava atrás do fim do clique: entra igual à velha e termina o zoom
+  // até 1× em 0,45 s (smootherstep), em movimento.
+  static let tailMin: Float = 1.25
+  static let tailDur = 0.45
+  private var tail: (a: SwitchGeometry, t0: Double, sid: Int)?
+  static func clampTail(_ g: SwitchGeometry, half: Float) -> SwitchGeometry {
+    let h = min(0.5, max(0.3, half))
+    let s = min(4, max(2 * h, g.s))
+    let lim = max(0, 0.5 * s - h)
+    return SwitchGeometry(s: s, tx: min(lim, max(-lim, g.tx)), ty: min(lim, max(-lim, g.ty)), exact: true)
+  }
+  var tailing: Bool { lock.lock(); defer { lock.unlock() }; return tail != nil }
   private let lock = NSLock()
   private var held = SwitchGeometry(exact: true)
   private var heldSid = 0
@@ -1295,7 +1312,7 @@ final class LiveLock: @unchecked Sendable {
   // 0.14.10: o clique leva o segurado de `a` até `t` pelo PROGRESSO do zoom (espalhado no movimento inteiro, nunca de uma vez);
   // trocando de lente no meio, continua de onde estava na lente nova (k0 = progresso na troca)
   private var prep: (a: SwitchGeometry, t: SwitchGeometry, z0: Double, z1: Double, sid: Int, k0: Float, k: Float)?
-  func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; pending = nil; prep = nil; lock.unlock() }
+  func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; pending = nil; prep = nil; tail = nil; lock.unlock() }
   // ---- memória da sessão: pulo da lente (nova → velha, quadro rápido) por par e sentido do zoom
   private static let memLock = NSLock()
   private static var mem: [String: (g: SwitchGeometry, t: Double, up: Bool)] = [:]
@@ -1345,11 +1362,12 @@ final class LiveLock: @unchecked Sendable {
     return String(format: "preparo %.3f pra %d (lembrado %.4f %+.4f %+.4f)", p, e.to, e.g.s, e.g.tx, e.g.ty)
   }
   // a saída rápida viu a troca e vai medir: a tela segura o último quadro da lente velha
-  func switched(from: Int, to: Int, at t: Double) {
+  func switched(from: Int, to: Int, at t: Double, step: Double = 0) {
     guard Self.on else { return }
     lock.lock(); defer { lock.unlock() }
     let expected = prep != nil || Self.memory(from: from, to: to, at: t) != nil || (heldSid == from && held.s > 1.001)
-    pending = (from, to, t, expected ? Self.expectedWait : Self.maxWait)
+    let parked = step > 0 && abs(log(step)) < 0.1
+    pending = (from, to, t, parked ? Self.parkedWait : (expected ? Self.expectedWait : Self.maxWait))
   }
   // medida da troca (g = lente NOVA → enquadramento da VELHA, no quadro rápido, só o pulo da lente). Devolve o que fez (diag)
   @discardableResult func resolve(from: Int, to: Int, g: SwitchGeometry?, at t: Double, half: Float) -> String {
@@ -1367,7 +1385,12 @@ final class LiveLock: @unchecked Sendable {
       if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
       return (g == nil ? "sem medida" : "medida tarde") + String(format: " (mantém %.4f %+.4f %+.4f)", base.s, base.tx, base.ty)
     }
-    held = Self.clamp(SwitchPlan.compose(base, g), half: half)
+    let full = SwitchPlan.compose(base, g)
+    if full.s > Self.tailMin {
+      tail = (Self.clampTail(full, half: half), t, to); held = SwitchGeometry(exact: true); prep = nil
+      return String(format: "cauda %.4f %+.4f %+.4f (termina o zoom em %.2f s)", full.s, full.tx, full.ty, Self.tailDur)
+    }
+    held = Self.clamp(full, half: half)
     // troca no meio do clique: o resto do movimento continua levando (agora a lente nova) até o alvo, de onde está
     if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
     return String(format: "enquadrada %.4f %+.4f %+.4f (preparo/segurada antes %.4f %+.4f %+.4f)", held.s, held.tx, held.ty, base.s, base.tx, base.ty)
@@ -1380,9 +1403,19 @@ final class LiveLock: @unchecked Sendable {
   }
   // geometria do quadro rápido da lente `sensor` agora; zoomStep = zoom pedido agora ÷ o do desenho anterior (solta pelo movimento);
   // zNow = zoom pedido agora (progresso do preparo do clique)
-  func geometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double = 0) -> SwitchGeometry {
+  func geometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double = 0, now: Double = 0) -> SwitchGeometry {
     guard Self.on else { return .identity }
     lock.lock(); defer { lock.unlock() }
+    if let tl = tail {
+      if sensor != 0 && sensor != tl.sid { tail = nil }
+      else {
+        let u = min(1, max(0, (now - tl.t0) / Self.tailDur))
+        if u >= 1 { tail = nil; held = SwitchGeometry(exact: true); heldSid = tl.sid; return .identity }
+        let k = Float(1 - u * u * u * (u * (u * 6 - 15) + 10))
+        let a = tl.a
+        return Self.clampTail(SwitchGeometry(s: exp(log(a.s) * k), tx: a.tx * k, ty: a.ty * k, exact: true), half: half)
+      }
+    }
     if let pr = prep, pr.sid == sensor, zNow > 0 {
       // pelo PROGRESSO do zoom do clique (suave), de onde estava até o alvo
       let u = min(1, max(0, log(zNow / pr.z0) / log(pr.z1 / pr.z0)))
@@ -1404,5 +1437,52 @@ final class LiveLock: @unchecked Sendable {
     // lente mudou sem medida desta peça (troca com a medida ocupada): a geometria era da outra lente — esquece
     if sensor != heldSid { if pending == nil { held = SwitchGeometry(exact: true); heldSid = sensor }; return .identity }
     return Self.clamp(held, half: half)
+  }
+}
+
+// 0.14.11 LEITURA DO warpTransform DO VISION (VNHomographicImageRegistrationRequest). A documentação não deixa claro o sentido
+// (alvo→referência ou o contrário), a origem do y nem a unidade (pixel × normalizada): as 8 leituras são calculadas e a certa é
+// APRENDIDA no aparelho com um quadro deslocado de propósito (`mode`). Geometria no padrão da troca: lente NOVA → enquadramento da
+// VELHA, escala s no centro + deslocamento t em fração do quadro, y pra baixo.
+enum VisionGeo {
+  // m = 3×3 em colunas: [c0.x c0.y c0.z  c1.x c1.y c1.z  c2.x c2.y c2.z]
+  static func invert(_ m: [Float]) -> [Float]? {
+    guard m.count == 9 else { return nil }
+    let a = m[0], b = m[3], c = m[6], d = m[1], e = m[4], f = m[7], g = m[2], h = m[5], i = m[8]   // linhas
+    let A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g
+    let det = a * A + b * B + c * C
+    guard abs(det) > 1e-9 else { return nil }
+    let r: [Float] = [A, -(b * i - c * h), b * f - c * e, B, a * i - c * g, -(a * f - c * d), C, -(a * h - b * g), a * e - b * d]   // linhas da inversa × det
+    // de volta pra colunas
+    return [r[0] / det, r[3] / det, r[6] / det, r[1] / det, r[4] / det, r[7] / det, r[2] / det, r[5] / det, r[8] / det]
+  }
+  static func candidates(_ m: [Float], w: Float, h: Float) -> [SwitchGeometry] {
+    guard m.count == 9, w > 0, h > 0 else { return [] }
+    var out: [SwitchGeometry] = []
+    for mm in [m, invert(m) ?? []] {
+      for (W, H) in [(w, h), (Float(1), Float(1))] {
+        for flip in [false, true] {
+          guard mm.count == 9, abs(mm[8]) > 1e-6 else { out.append(SwitchGeometry(s: -1)); continue }
+          let z = mm[8], a = mm[0] / z, b = mm[1] / z, c = mm[3] / z, d = mm[4] / z, e = mm[6] / z, f = mm[7] / z
+          let det = a * d - c * b
+          guard det > 1e-6 else { out.append(SwitchGeometry(s: -1)); continue }
+          let cx = W / 2, cy = H / 2
+          let tx = a * cx + c * cy + e - cx
+          var ty = b * cx + d * cy + f - cy
+          if flip { ty = -ty }
+          out.append(SwitchGeometry(s: det.squareRoot(), tx: tx / W, ty: ty / H, exact: true))
+        }
+      }
+    }
+    return out
+  }
+  // índice da leitura que devolve a verdade conhecida (−1 = nenhuma bate)
+  static func mode(_ c: [SwitchGeometry], truth: SwitchGeometry) -> Int {
+    var best = -1, bestErr: Float = 0.02
+    for (i, g) in c.enumerated() where g.s > 0 {
+      let err = abs(g.s - truth.s) + abs(g.tx - truth.tx) + abs(g.ty - truth.ty)
+      if err < bestErr { bestErr = err; best = i }
+    }
+    return best
   }
 }

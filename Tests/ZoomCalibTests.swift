@@ -718,6 +718,55 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       let c = LiveLock.clamp(SwitchGeometry(s: 0.85, tx: 0.08, ty: -0.09, exact: true), half: half)
       check(c.s >= 2 * half - 1e-5 && abs(c.tx) <= 0.5 * c.s - half + 1e-5 && abs(c.ty) <= 0.5 * c.s - half + 1e-5, String(format: "pulo grande fica dentro da sobra: %.4f %+.4f %+.4f", c.s, c.tx, c.ty))
     }
+    print("== 0.14.11: leitura do Vision, espera parada e cauda do zoom-out")
+    do {
+      let w: Float = 480, h: Float = 270
+      let truth = SwitchGeometry(s: 1 / 1.1, tx: -0.04 / 1.1, ty: -0.03 / 1.1, exact: true)
+      // homografia nova→velha em pixel, y pra baixo: x' = s x + e
+      let e = w / 2 * (1 - truth.s) + truth.tx * w, f = h / 2 * (1 - truth.s) + truth.ty * h
+      let direct: [Float] = [truth.s, 0, 0, 0, truth.s, 0, e, f, 1]
+      let c0 = VisionGeo.candidates(direct, w: w, h: h)
+      check(VisionGeo.mode(c0, truth: truth) == 0, "leitura direta em pixel reconhecida")
+      if let inv = VisionGeo.invert(direct) {
+        let ci = VisionGeo.candidates(inv, w: w, h: h), md = VisionGeo.mode(ci, truth: truth)
+        check(md == 4, "leitura inversa reconhecida (modo \(md))")
+        let g = ci[md]
+        check(abs(g.s - truth.s) < 1e-4 && abs(g.tx - truth.tx) < 1e-4 && abs(g.ty - truth.ty) < 1e-4, "inversa devolve a mesma geometria")
+      }
+      // y pra cima (origem embaixo): y_up' = s y_up + (h(1−s) − f)
+      let up: [Float] = [truth.s, 0, 0, 0, truth.s, 0, e, h * (1 - truth.s) - f, 1]
+      check(VisionGeo.mode(VisionGeo.candidates(up, w: w, h: h), truth: truth) == 1, "leitura com y pra cima reconhecida")
+      // normalizada (0–1)
+      let en = 0.5 * (1 - truth.s) + truth.tx, fn = 0.5 * (1 - truth.s) + truth.ty
+      check(VisionGeo.mode(VisionGeo.candidates([truth.s, 0, 0, 0, truth.s, 0, en, fn, 1], w: w, h: h), truth: truth) == 2, "leitura normalizada reconhecida")
+      check(VisionGeo.mode(VisionGeo.candidates([1, 0, 0, 0, 1, 0, 0, 0, 1], w: w, h: h), truth: truth) == -1, "nada bate: não usa o Vision")
+      let half = Float(0.5 / 1.1)
+      let lp = LiveLock()
+      lp.switched(from: 1, to: 2, at: 0, step: 1.06)
+      check(lp.holding(at: 0.1) && !lp.holding(at: 0.13), "troca com o zoom parado: segura a velha até \(LiveLock.parkedWait) s")
+      lp.reset(); lp.switched(from: 1, to: 2, at: 0, step: 1.5)
+      check(!lp.holding(at: 0.05), "troca no meio do zoom: não segura além de \(LiveLock.maxWait) s")
+      // zoom-out: principal parada em 2,4×, ultra em 1× → a ultra entra ampliada igual e termina o zoom em movimento
+      let lt = LiveLock()
+      lt.switched(from: 2, to: 1, at: 10, step: 0.92)
+      let st = lt.resolve(from: 2, to: 1, g: SwitchGeometry(s: 2.2, tx: -0.03, ty: 0.05, exact: true), at: 10.05, half: half)
+      check(st.hasPrefix("cauda") && lt.tailing, "zoom-out com pulo grande vira cauda: " + st)
+      let g0 = lt.geometry(sensor: 1, zoomStep: 1, half: half, now: 10.05)
+      check(abs(g0.s - 2.2) < 1e-3 && abs(g0.tx + 0.03) < 1e-3 && abs(g0.ty - 0.05) < 1e-3, String(format: "ultra entra igual à principal: %.4f %+.4f %+.4f", g0.s, g0.tx, g0.ty))
+      var prev = g0.s, mono = true, maxStep: Float = 0
+      for i in 1...27 {   // 60 qps durante 0,45 s
+        let g = lt.geometry(sensor: 1, zoomStep: 1, half: half, now: 10.05 + Double(i) / 60)
+        if g.s > prev + 1e-5 { mono = false }
+        maxStep = max(maxStep, abs(log(g.s / prev))); prev = g.s
+        check(g.s * 0.5 - max(abs(g.tx), abs(g.ty)) >= half - 1e-4, "cauda sem borda (quadro \(i))")
+      }
+      check(mono && prev < 1.0005, String(format: "cauda só abre, até 1× (fim %.4f)", prev))
+      check(maxStep < 0.085, String(format: "cauda suave: maior passo %.1f%% por desenho (0,45 s smootherstep de 2,2×)", maxStep * 100))
+      check(lt.geometry(sensor: 1, zoomStep: 1, half: half, now: 10.6).isIdentity && !lt.tailing, "terminou: lente como ela é")
+      // pulo pequeno (paralaxe da chegada) continua segurado até o próximo zoom, nunca cauda
+      let lh = LiveLock(); lh.switched(from: 1, to: 2, at: 0, step: 1.06)
+      check(!lh.resolve(from: 1, to: 2, g: SwitchGeometry(s: 0.95, tx: 0.01, ty: 0.01, exact: true), at: 0.05, half: half).hasPrefix("cauda") && !lh.tailing, "paralaxe da chegada: segura, sem cauda")
+    }
     print("== tela sem atraso: preparo no clique (0.14.8, paralaxe de perto)")
     do {
       var r3 = RNG(s: 777)

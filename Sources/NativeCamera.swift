@@ -864,6 +864,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       var presets: [Double] = []
       for v in rawPresets.sorted() where !presets.contains(where: { abs($0 - v) < 0.05 * max(1, v) }) { presets.append(v) }
       renderer.teleSwitchRaw = cam.isVirtualDevice && switches.count >= 2 ? (switches.last ?? 0) : 0
+      renderer.wideSwitchRaw = cam.isVirtualDevice ? (switches.first ?? 0) : 0
       let options = NativeCapturePolicy.profiles(catalog, hdr: wantsHDR, log: wantsLog)
       let hdrOK = catalog.contains { $0.supports(chosen, hdr: true) }
       let logOK = catalog.contains { $0.supports(chosen, hdr: false, log: true) }

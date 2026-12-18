@@ -21,8 +21,8 @@ settings:
     INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
     DEVELOPMENT_LANGUAGE: pt-BR
     INFOPLIST_KEY_CFBundleDevelopmentRegion: pt-BR
-    MARKETING_VERSION: "0.14.10"
-    CURRENT_PROJECT_VERSION: "103"
+    MARKETING_VERSION: "0.14.11"
+    CURRENT_PROJECT_VERSION: "104"
 targets:
   CowboyRec:
     type: application
