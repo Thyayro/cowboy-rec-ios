@@ -857,7 +857,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     } else { image = image.cropped(to: fit) }
     image = image.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(origin: .zero, size: target)))
     // 0.14.1: troca de lente = o mesmo dissolve curto da tela estabilizada (0,18 s), sem deslocar nem ampliar
-    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid { liveXfade = (pv.image, now, geo.isIdentity ? Self.liveXfadeDur : (parked ? Self.liveXfadeParked : Self.liveXfadeMatched)); liveLeft = (pv.sid, now) }
+    // 0.14.13 (19/12 07:15, trechos): a troca cai no ÚLTIMO quadro do movimento — dissolver o quadro velho (ultra em 9,2×, ainda
+    // andando) por 0,35 s em cima da principal em 10× = imagem DUPLA desencaixada ("a posição não encaixou"). Só dissolve com o zoom
+    // parado (mesmo zoom nos dois quadros); no movimento, corte seco (o movimento esconde, o salto real da lente é ~3%).
+    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid { liveXfade = parked ? (pv.image, now, Self.liveXfadeParked) : nil; liveLeft = (pv.sid, now) }
     let fresh = image
     if let x = liveXfade {
       let a = (now - x.t0) / x.dur
