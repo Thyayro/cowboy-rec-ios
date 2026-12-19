@@ -1289,14 +1289,41 @@ final class LiveLock: @unchecked Sendable {
   static let memAge = 900.0        // s: pulo lembrado vale 15 min (muda com a distância do objeto)
   // 0.14.11 (18/12 21:11, trecho medido): troca com o zoom PARADO (chegada/fim da volta) — a tela segura a velha até 0,12 s pra
   // medida (Vision) chegar; parado, segurar 3 quadros não aparece. No meio do zoom continua ≤ 35 ms (segurar = engasgo).
-  static let parkedWait = 0.12
+  // 0.14.12 (19/12 03:23, trechos medidos): a espera virou CONGELAMENTO — 200 ms parado em TODA troca (5 por clique de ida e
+  // volta), inclusive no meio da volta (9,8→3,4 com a tela parada) e a medida chegava em ~130 ms = "tarde" mesmo assim. A tela
+  // NUNCA segura quadro: a lente nova entra na hora no enquadramento que a tela mostrava (herdado). A janela só decide se uma
+  // medida chega a tempo de valer (≤1 quadro).
+  static let parkedWait = 0.035
   // 0.14.11 CAUDA DO ZOOM-OUT: medido 21:11 — no 5→0,5 a principal fica parada em ~2,4× (não mostra menos que a troca 2,0) e a
   // ultra entra em 1× com DISSOLVE: a escala pulava ~2,4× num fade ("comendo escala no zoom out"). Lente nova que precisa ser
   // AMPLIADA além de 1,25× pra ficar igual à velha = a tela estava atrás do fim do clique: entra igual à velha e termina o zoom
   // até 1× em 0,45 s (smootherstep), em movimento.
   static let tailMin: Float = 1.25
   static let tailDur = 0.45
-  private var tail: (a: SwitchGeometry, t0: Double, sid: Int)?
+  // 0.14.12: a cauda nasce NA TROCA pela previsão (zoom do conteúdo da velha ÷ o da nova — tele parada em 10, principal em 2),
+  // sem esperar medida; e começa continuando a velocidade da tela (a lente velha estava PARADA no limite dela enquanto o zoom do
+  // aparelho andava): parte da velocidade do conteúdo é cancelada no começo (Hermite), sem arrancada.
+  static let tailEase: Float = 0.6
+  private var tail: (a: SwitchGeometry, m0: Float, t0: Double, sid: Int, from: Int, base: SwitchGeometry)?
+  // 0.14.12 APROXIMAÇÃO DO LIMITE (volta cruzando a principal): a principal não mostra menos que a troca (2,0) — o conteúdo
+  // batia nela correndo e PARAVA seco até a ultra entrar. A tela desacelera antes (amplia até ~19% perto do limite, softplus no
+  // log do zoom), sem parada seca; a ultra entra continuando dali (cauda).
+  static let govWidth = 0.25
+  private var click: (z0: Double, z1: Double)?
+  private var gov: Float = 1
+  private var prevSid = 0
+  private func tailAt(_ tl: (a: SwitchGeometry, m0: Float, t0: Double, sid: Int, from: Int, base: SwitchGeometry), now: Double) -> SwitchGeometry? {
+    let u = Float(min(1, max(0, (now - tl.t0) / Self.tailDur)))
+    if u >= 1 { return nil }
+    let h = 2 * u * u * u - 3 * u * u + 1, g = u * u * u - 2 * u * u + u
+    return SwitchGeometry(s: exp(log(tl.a.s) * h + tl.m0 * g), tx: tl.a.tx * h, ty: tl.a.ty * h, exact: true)
+  }
+  static func govScale(zNow: Double, floor: Double) -> Float {
+    guard zNow > 0, floor > 0 else { return 1 }
+    let w = govWidth, x = (log(zNow) - log(floor)) / w
+    let d = log(floor) + (x > 20 ? w * x : w * log1p(exp(x)))
+    return Float(exp(d - max(log(zNow), log(floor))))
+  }
   static func clampTail(_ g: SwitchGeometry, half: Float) -> SwitchGeometry {
     let h = min(0.5, max(0.3, half))
     let s = min(4, max(2 * h, g.s))
@@ -1312,7 +1339,7 @@ final class LiveLock: @unchecked Sendable {
   // 0.14.10: o clique leva o segurado de `a` até `t` pelo PROGRESSO do zoom (espalhado no movimento inteiro, nunca de uma vez);
   // trocando de lente no meio, continua de onde estava na lente nova (k0 = progresso na troca)
   private var prep: (a: SwitchGeometry, t: SwitchGeometry, z0: Double, z1: Double, sid: Int, k0: Float, k: Float)?
-  func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; pending = nil; prep = nil; tail = nil; lock.unlock() }
+  func reset() { lock.lock(); held = SwitchGeometry(exact: true); heldSid = 0; prevSid = 0; pending = nil; prep = nil; tail = nil; click = nil; gov = 1; lock.unlock() }
   // ---- memória da sessão: pulo da lente (nova → velha, quadro rápido) por par e sentido do zoom
   private static let memLock = NSLock()
   private static var mem: [String: (g: SwitchGeometry, t: Double, up: Bool)] = [:]
@@ -1351,6 +1378,7 @@ final class LiveLock: @unchecked Sendable {
   @discardableResult func plan(sid: Int, z0: Double, z1: Double, half: Float, at t: Double) -> String {
     guard Self.on, sid != 0, z0 > 0, z1 > 0, abs(log(z1 / z0)) > 0.05 else { return "sem preparo" }
     lock.lock(); defer { lock.unlock() }
+    click = (z0, z1)
     let a = heldSid == sid ? held : SwitchGeometry(exact: true)
     guard let e = Self.expected(from: sid, up: z1 > z0, at: t) else {
       // sem troca lembrada: o que estiver segurado sai junto com o zoom (espalhado), nada de preparo
@@ -1362,12 +1390,32 @@ final class LiveLock: @unchecked Sendable {
     return String(format: "preparo %.3f pra %d (lembrado %.4f %+.4f %+.4f)", p, e.to, e.g.s, e.g.tx, e.g.ty)
   }
   // a saída rápida viu a troca e vai medir: a tela segura o último quadro da lente velha
-  func switched(from: Int, to: Int, at t: Double, step: Double = 0) {
-    guard Self.on else { return }
+  // 0.14.12: chamada em TODA troca vista na saída rápida (medindo ou não). prior = zoom do conteúdo da velha ÷ o da nova;
+  // speed = velocidade (log/s) do zoom do aparelho na troca. Devolve o que a tela fez (diag).
+  @discardableResult func switched(from: Int, to: Int, at t: Double, step: Double = 0, prior: Double = 1, speed: Double = 0, half: Float = 0.45) -> String {
+    guard Self.on else { return "desligada" }
     lock.lock(); defer { lock.unlock() }
     let expected = prep != nil || Self.memory(from: from, to: to, at: t) != nil || (heldSid == from && held.s > 1.001)
     let parked = step > 0 && abs(log(step)) < 0.1
     pending = (from, to, t, parked ? Self.parkedWait : (expected ? Self.expectedWait : Self.maxWait))
+    // enquadramento que a tela mostrava na lente velha AGORA (cauda em andamento, segurado/preparo, aproximação do limite)
+    var base = SwitchGeometry(exact: true)
+    if let tl = tail, tl.sid == from { base = tailAt(tl, now: t) ?? SwitchGeometry(exact: true) }
+    else if heldSid == from || heldSid == 0 { base = held }
+    tail = nil
+    if gov > 1.0001 { base = SwitchPlan.compose(SwitchGeometry(s: gov, tx: 0, ty: 0, exact: true), base) }
+    gov = 1
+    prevSid = from
+    let full = SwitchPlan.compose(base, SwitchGeometry(s: Float(max(0.2, prior)), tx: 0, ty: 0, exact: true))
+    if Float(prior) > 1.0001 && full.s > Self.tailMin {
+      let m0 = speed < 0 ? Float(-speed * Self.tailDur) * Self.tailEase : 0
+      tail = (Self.clampTail(full, half: half), m0, t, to, from, Self.clamp(base, half: half))
+      held = SwitchGeometry(exact: true); heldSid = to; prep = nil
+      return String(format: "cauda %.4f (velocidade %.2f/s, termina em %.2f s)", full.s, speed, Self.tailDur)
+    }
+    held = Self.clamp(base, half: half); heldSid = to
+    if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
+    return String(format: "herdado %.4f %+.4f %+.4f (sem segurar quadro)", held.s, held.tx, held.ty)
   }
   // medida da troca (g = lente NOVA → enquadramento da VELHA, no quadro rápido, só o pulo da lente). Devolve o que fez (diag)
   @discardableResult func resolve(from: Int, to: Int, g: SwitchGeometry?, at t: Double, half: Float) -> String {
@@ -1375,7 +1423,8 @@ final class LiveLock: @unchecked Sendable {
     lock.lock(); defer { lock.unlock() }
     // medida de uma troca anterior chegando depois de outra começar: não mexe na que está em andamento
     if let p = pending, p.from != from || p.to != to { return "troca anterior (ignorada)" }
-    let base = heldSid == from ? held : SwitchGeometry(exact: true)
+    if let tl = tail, tl.sid == to { pending = nil; return "cauda pela previsão (medida não mexe)" }
+    let base = heldSid == from || heldSid == to ? held : SwitchGeometry(exact: true)
     let late = pending.map { t - $0.t0 > $0.wait } ?? true
     pending = nil
     heldSid = to
@@ -1387,12 +1436,12 @@ final class LiveLock: @unchecked Sendable {
     }
     let full = SwitchPlan.compose(base, g)
     if full.s > Self.tailMin {
-      tail = (Self.clampTail(full, half: half), t, to); held = SwitchGeometry(exact: true); prep = nil
+      tail = (Self.clampTail(full, half: half), 0, t, to, from, Self.clamp(base, half: half)); held = SwitchGeometry(exact: true); prep = nil
       return String(format: "cauda %.4f %+.4f %+.4f (termina o zoom em %.2f s)", full.s, full.tx, full.ty, Self.tailDur)
     }
     held = Self.clamp(full, half: half)
     // troca no meio do clique: o resto do movimento continua levando (agora a lente nova) até o alvo, de onde está
-    if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
+    if let pr = prep, pr.sid == from || pr.sid == to { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
     return String(format: "enquadrada %.4f %+.4f %+.4f (preparo/segurada antes %.4f %+.4f %+.4f)", held.s, held.tx, held.ty, base.s, base.tx, base.ty)
   }
   // segurando o último quadro da lente velha (a tela não desenha a nova ainda)
@@ -1403,19 +1452,26 @@ final class LiveLock: @unchecked Sendable {
   }
   // geometria do quadro rápido da lente `sensor` agora; zoomStep = zoom pedido agora ÷ o do desenho anterior (solta pelo movimento);
   // zNow = zoom pedido agora (progresso do preparo do clique)
-  func geometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double = 0, now: Double = 0) -> SwitchGeometry {
+  func geometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double = 0, now: Double = 0, floor: Double = 0) -> SwitchGeometry {
     guard Self.on else { return .identity }
     lock.lock(); defer { lock.unlock() }
+    // aproximação do limite da lente (só na volta que cruza a troca de baixo, com a lente velha ainda no ar)
+    var gv: Float = 1
+    if floor > 0, let c = click, c.z0 > floor * 1.3, c.z1 < floor * 0.98, zNow > 0, sensor != 0 { gv = Self.govScale(zNow: zNow, floor: floor) }
+    let gvGeo = SwitchGeometry(s: gv, tx: 0, ty: 0, exact: true)
     if let tl = tail {
+      if sensor == tl.from && sensor != 0 { gov = 1; return tl.base }   // quadro atrasado da lente velha: como ela estava
       if sensor != 0 && sensor != tl.sid { tail = nil }
-      else {
-        let u = min(1, max(0, (now - tl.t0) / Self.tailDur))
-        if u >= 1 { tail = nil; held = SwitchGeometry(exact: true); heldSid = tl.sid; return .identity }
-        let k = Float(1 - u * u * u * (u * (u * 6 - 15) + 10))
-        let a = tl.a
-        return Self.clampTail(SwitchGeometry(s: exp(log(a.s) * k), tx: a.tx * k, ty: a.ty * k, exact: true), half: half)
-      }
+      else if let g = tailAt(tl, now: now) {
+        gov = gv
+        return Self.clampTail(gv > 1.0001 ? SwitchPlan.compose(gvGeo, g) : g, half: half)
+      } else { tail = nil; held = SwitchGeometry(exact: true); heldSid = tl.sid }
     }
+    gov = gv
+    let out = baseGeometry(sensor: sensor, zoomStep: zoomStep, half: half, zNow: zNow)
+    return gv > 1.0001 ? Self.clamp(SwitchPlan.compose(gvGeo, out), half: half) : out
+  }
+  private func baseGeometry(sensor: Int, zoomStep: Double, half: Float, zNow: Double) -> SwitchGeometry {
     if let pr = prep, pr.sid == sensor, zNow > 0 {
       // pelo PROGRESSO do zoom do clique (suave), de onde estava até o alvo
       let u = min(1, max(0, log(zNow / pr.z0) / log(pr.z1 / pr.z0)))
@@ -1427,15 +1483,16 @@ final class LiveLock: @unchecked Sendable {
       if held.isIdentity { held = SwitchGeometry(exact: true) }
       return Self.clamp(held, half: half)
     }
-    if let pr = prep, pr.sid != sensor, pending == nil { prep = nil }   // (medindo a troca: o plano espera a medida pra continuar)
+    if let pr = prep, pr.sid != sensor, sensor != prevSid, pending == nil { prep = nil }   // (quadro atrasado da velha não derruba o plano)
     if zoomStep > 0, abs(log(zoomStep)) > 1e-5, !held.isIdentity, prep == nil {
       let k = Float(max(0, 1 - abs(log(zoomStep)) / Self.releaseLog))
       held = held.mix(k)
       if held.isIdentity { held = SwitchGeometry(exact: true) }
     }
     guard sensor != 0 else { return .identity }
-    // lente mudou sem medida desta peça (troca com a medida ocupada): a geometria era da outra lente — esquece
-    if sensor != heldSid { if pending == nil { held = SwitchGeometry(exact: true); heldSid = sensor }; return .identity }
+    // 0.14.12: lente mudou sem passar por `switched` (ou quadro atrasado da velha): HERDA o enquadramento (antes zerava = a escala
+    // piscava 1,0855 → 1 → 1,0855 na entrada da tele, medido 19/12)
+    if sensor != heldSid { if sensor != prevSid { prevSid = heldSid; heldSid = sensor } }
     return Self.clamp(held, half: half)
   }
 }
