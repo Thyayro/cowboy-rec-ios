@@ -276,7 +276,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       lensColorSwitch(pf.buffer, buffer, pts: pts)   // cor/luz: em TODA troca (parado ou andando)
       // 0.14.12: a tela decide NA HORA (herda o enquadramento ou começa a cauda pela previsão), medindo ou não — sem segurar quadro
       if lightPreview {
-        let st = liveLock.switched(from: pf.id, to: sid, at: CACurrentMediaTime(), step: switchStep, prior: switchPrior, speed: switchSpeed, half: Float(0.5 / max(1, cropNow)))
+        let up = LensID.name(pf.buffer) == "ultra" && LensID.name(buffer) == "wide" && switchStep >= 0.999
+        let st = liveLock.switched(from: pf.id, to: sid, at: CACurrentMediaTime(), step: switchStep, prior: switchPrior, speed: switchSpeed, half: Float(0.5 / max(1, cropNow)), lensJump: up ? LiveLock.wideJumpUp : 1)
         onSwitch?(["etapa": "tela", "de": "\(pf.id)", "para": "\(sid)", "status": st, "previsto": String(format: "%.4f", switchPrior), "velocidade": String(format: "%.2f", switchSpeed)])
       }
       if switchJob {

@@ -1392,7 +1392,10 @@ final class LiveLock: @unchecked Sendable {
   // a saída rápida viu a troca e vai medir: a tela segura o último quadro da lente velha
   // 0.14.12: chamada em TODA troca vista na saída rápida (medindo ou não). prior = zoom do conteúdo da velha ÷ o da nova;
   // speed = velocidade (log/s) do zoom do aparelho na troca. Devolve o que a tela fez (diag).
-  @discardableResult func switched(from: Int, to: Int, at t: Double, step: Double = 0, prior: Double = 1, speed: Double = 0, half: Float = 0.45) -> String {
+  // 0.14.14: pulo de escala da LENTE na subida ultra→principal (medido 19/12 07:15 em 5 chegadas: a principal entra 2,96% maior
+  // que a ultra no mesmo zoom; histórico 2,9–5%). Compensado na hora, dentro da sobra (lensJump = escala nova→velha).
+  static let wideJumpUp: Float = 1 / 1.0296
+  @discardableResult func switched(from: Int, to: Int, at t: Double, step: Double = 0, prior: Double = 1, speed: Double = 0, half: Float = 0.45, lensJump: Float = 1) -> String {
     guard Self.on else { return "desligada" }
     lock.lock(); defer { lock.unlock() }
     let expected = prep != nil || Self.memory(from: from, to: to, at: t) != nil || (heldSid == from && held.s > 1.001)
@@ -1413,9 +1416,10 @@ final class LiveLock: @unchecked Sendable {
       held = SwitchGeometry(exact: true); heldSid = to; prep = nil
       return String(format: "cauda %.4f (velocidade %.2f/s, termina em %.2f s)", full.s, speed, Self.tailDur)
     }
+    if abs(lensJump - 1) > 1e-4 { base = SwitchPlan.compose(base, SwitchGeometry(s: lensJump, tx: 0, ty: 0, exact: true)) }
     held = Self.clamp(base, half: half); heldSid = to
     if let pr = prep, pr.sid == from { prep = (held, pr.t, pr.z0, pr.z1, to, pr.k, pr.k) }
-    return String(format: "herdado %.4f %+.4f %+.4f (sem segurar quadro)", held.s, held.tx, held.ty)
+    return String(format: "herdado %.4f %+.4f %+.4f (sem segurar quadro%@)", held.s, held.tx, held.ty, abs(lensJump - 1) > 1e-4 ? String(format: ", pulo da lente %.4f", lensJump) : "")
   }
   // medida da troca (g = lente NOVA → enquadramento da VELHA, no quadro rápido, só o pulo da lente). Devolve o que fez (diag)
   @discardableResult func resolve(from: Int, to: Int, g: SwitchGeometry?, at t: Double, half: Float) -> String {

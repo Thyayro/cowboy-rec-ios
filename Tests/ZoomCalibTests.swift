@@ -822,6 +822,10 @@ func check(_ ok: Bool, _ msg: String) { if ok { print("OK   " + msg) } else { pr
       _ = la.switched(from: 2, to: 1, at: 31, step: 0.95, prior: 2 / 1.6, speed: -2, half: half)
       let gu = la.geometry(sensor: 1, zoomStep: 1, half: half, zNow: 1.6, now: 31)
       check(abs(1.6 * Double(gu.s) / shown - 1) < 0.002, String(format: "ultra entra no mesmo zoom de tela: %.4f × %.4f", 1.6 * Double(gu.s), shown))
+      // 0.14.14: subida ultra→principal compensa os 2,96% medidos, dentro da sobra
+      let lj = LiveLock(); _ = lj.switched(from: 1, to: 2, at: 50, step: 1.08, prior: 0.92, speed: 2, half: half, lensJump: LiveLock.wideJumpUp)
+      let gj = lj.geometry(sensor: 2, zoomStep: 1, half: half)
+      check(abs(gj.s - LiveLock.wideJumpUp) < 1e-4 && gj.s >= 2 * half, String(format: "principal entra compensada: %.4f", gj.s))
       // clique que PARA na principal (5→1): sem aproximação (nada de ampliar parado)
       let lq = LiveLock(); _ = lq.plan(sid: 2, z0: 10, z1: 2, half: half, at: 40)
       check(lq.geometry(sensor: 2, zoomStep: 1, half: half, zNow: 2, floor: 2).isIdentity, "5→1 parado na principal: sem ampliação")
