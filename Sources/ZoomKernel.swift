@@ -1335,7 +1335,7 @@ final class LiveLock: @unchecked Sendable {
   private var held = SwitchGeometry(exact: true)
   private var heldSid = 0
   private var pending: (from: Int, to: Int, t0: Double, wait: Double)?
-  static let expectedWait = 0.1   // 0.14.9: troca esperada (preparo/lembrado) — no aparelho a medida chegou tarde pros 35 ms
+  static let expectedWait = 0.035   // 0.14.12: sem segurar quadro (era 0,1 s na 0.14.9 = congelava a tela na troca)
   // 0.14.10: o clique leva o segurado de `a` até `t` pelo PROGRESSO do zoom (espalhado no movimento inteiro, nunca de uma vez);
   // trocando de lente no meio, continua de onde estava na lente nova (k0 = progresso na troca)
   private var prep: (a: SwitchGeometry, t: SwitchGeometry, z0: Double, z1: Double, sid: Int, k0: Float, k: Float)?
