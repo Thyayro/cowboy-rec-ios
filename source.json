@@ -1,0 +1,109 @@
+{
+  "name": "Cowboy Rec",
+  "identifier": "com.cowboy.rec.source",
+  "subtitle": "Versões do Cowboy Rec",
+  "sourceURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/source.json",
+  "iconURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/icon.png",
+  "tintColor": "#F5C518",
+  "apps": [
+    {
+      "name": "Cowboy Rec",
+      "bundleIdentifier": "com.cowboy.rec.personal",
+      "developerName": "Cowboy do Consórcio",
+      "subtitle": "Apple Log direto na nuvem",
+      "localizedDescription": "Câmera Apple Log que grava direto na nuvem Cowboy.",
+      "iconURL": "https://raw.githubusercontent.com/Thyayro/cowboy-rec-ios/altstore/icon.png",
+      "tintColor": "#F5C518",
+      "category": "photo-video",
+      "versions": [
+        {
+          "version": "0.14.15",
+          "date": "2026-12-20T03:03:05Z",
+          "localizedDescription": "0.14.15 — troca de lente no meio de panorâmica sem imagem dupla\n\nMedido 19/12 23:52: com assunto perto e pouca luz o iOS segura a ultra em 5× por ~2,6 s e troca pra principal depois de parar, às vezes no meio de um giro do celular; o dissolve cruzava duas cenas (flick/imagem dupla). Agora dissolve só com zoom E celular parados; girando = corte seco. Compensação de 2,96% só em troca durante o zoom.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.15-test/CowboyRec-unsigned.ipa",
+          "size": 2771896,
+          "minOSVersion": "17.2",
+          "buildVersion": "108"
+        },
+        {
+          "version": "0.14.14",
+          "date": "2026-12-19T07:59:44Z",
+          "localizedDescription": "0.14.14 — chegada na principal compensada (+2,96% medido)\n\nCompensa o pulo de escala da principal na subida ultra→principal (medido em 5 chegadas 19/12). Inclui 0.14.12/0.14.13.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.14-test/CowboyRec-0.14.14.ipa",
+          "size": 2771533,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.13",
+          "date": "2026-12-19T07:23:17Z",
+          "localizedDescription": "0.14.13 — troca de lente sem congelar, sem imagem dupla na chegada, volta contínua\n\n0.14.12: tela sem atraso nunca segura quadro; lente nova herda o enquadramento; cauda da volta pela previsão (tele e principal); aproximação suave do limite da principal. 0.14.13: troca no movimento sem dissolve (fantasma do quadro velho = imagem dupla na chegada).",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.13-test/CowboyRec-0.14.13.ipa",
+          "size": 2771230,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.10",
+          "date": "2026-12-18T18:25:35Z",
+          "localizedDescription": "0.14.10 — preparo maior na chegada + volta sem pulo de casa\n\nMedido 18/12 18:15 (0.14.9): chegada enquadrada mas 14,5% de lado passava da sobra (4,4% ficava); na volta o ajuste segurado saía nos 2 primeiros quadros. Agora preparo até 1,35 e soltura espalhada pelo clique inteiro. Build 103.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.10-test/CowboyRec-0.14.10-unsigned.ipa",
+          "size": 2743218,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.9",
+          "date": "2026-12-18T17:47:32Z",
+          "localizedDescription": "0.14.9 — medida da troca a tempo (janela maior + espera 0,1 s na troca esperada)\n\nMedido 18/12 17:20 (0.14.8): com preparo o pulo variou 3 pontos do lembrado, caía na busca larga e chegava tarde; a lente entrava com o pulo inteiro (~12,5%). Build 102.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.9-test/CowboyRec-0.14.9-unsigned.ipa",
+          "size": 2742960,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.8",
+          "date": "2026-12-18T17:08:55Z",
+          "localizedDescription": "0.14.8 — troca de lente com preparo durante o zoom (objeto perto)\n\nMedido 18/12 16:52: com objeto a poucos cm a principal entra ~12% maior e ~5% deslocada da ultra; a busca não alcançava e a tela não tinha sobra. Agora o clique prepara a sobra durante o zoom pelo pulo lembrado do par (sessão, 15 min), a lente nova entra medida dentro dela; busca larga; falha mantém o preparo. Build 101.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.8-test/CowboyRec-0.14.8-unsigned.ipa",
+          "size": 2742441,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.7",
+          "date": "2026-12-18T16:31:28Z",
+          "localizedDescription": "0.14.7 — zoom suave (acelera e desacelera) + chegada sem tranco\n\nMedido 18/12 16:07 (0.14.6): velocidade constante com parada seca, tela parando até 150 ms na chegada, pisca de 1 quadro na ultra depois de chegar. Agora: curva suave (sai e chega parado), trava ≤1 quadro, dissolve da troca 0,35 s suave, pisca de volta pra lente anterior ignorado. Build 100.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.7-test/CowboyRec-0.14.7-unsigned.ipa",
+          "size": 2736459,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        },
+        {
+          "version": "0.14.6",
+          "date": "2026-12-18T15:37:07Z",
+          "localizedDescription": "0.14.6 — zoom com velocidade constante + troca de lente sem congelar\n\nMedido no aparelho (18/12, 0.14.5): a tela congelava ~300 ms na chegada do 0,5→5 e uma troca medida errada deslocava a posição; o clique corria 160 ms e freava numa cauda de 380 ms. Agora: clique em ritmo constante (mesma duração, rampa curta nas pontas), trava da tela no máximo 0,07 s, troca na chegada medida guiada pelo passo do zoom. Build 99.",
+          "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.6-test/CowboyRec-0.14.6-unsigned.ipa",
+          "size": 2736652,
+          "minOSVersion": "17.2",
+          "buildVersion": "1"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Gravar vídeo.",
+          "NSMicrophoneUsageDescription": "Gravar o som do vídeo.",
+          "NSPhotoLibraryUsageDescription": "Mandar vídeos da galeria.",
+          "NSPhotoLibraryAddUsageDescription": "Salvar na galeria."
+        }
+      },
+      "version": "0.14.15",
+      "versionDate": "2026-12-20T03:03:05Z",
+      "versionDescription": "0.14.15 — troca de lente no meio de panorâmica sem imagem dupla\n\nMedido 19/12 23:52: com assunto perto e pouca luz o iOS segura a ultra em 5× por ~2,6 s e troca pra principal depois de parar, às vezes no meio de um giro do celular; o dissolve cruzava duas cenas (flick/imagem dupla). Agora dissolve só com zoom E celular parados; girando = corte seco. Compensação de 2,96% só em troca durante o zoom.",
+      "downloadURL": "https://github.com/Thyayro/cowboy-rec-ios/releases/download/v0.14.15-test/CowboyRec-unsigned.ipa",
+      "size": 2771896
+    }
+  ],
+  "news": []
+}
