@@ -39,6 +39,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   // 0.14.7: lente que a tela acabou de deixar (pisca de volta por 1 quadro logo depois da troca = ignorado)
   private var liveLeft: (sid: Int, t: Double)?
   static let liveXfadeDur = 0.35   // tela sem atraso: dissolve da troca mais longo e suave (0,18 s era tranco na chegada)
+  static let xfadeMaxTurn = 0.2   // 0.14.15: celular virando mais que isso (rad/s, média ±0,12 s) = corte seco na troca, sem fantasma
   static let liveXfadeParked = 0.25    // 0.14.12: troca depois de parar (tele chega ~0,4 s depois), mesmo enquadramento: nitidez/cor passam devagar
   static let liveXfadeMatched = 0.12   // 0.14.11: lente nova entrou medida (mesmo enquadramento): dissolve curto, sem fantasma
   static let flipGuard = 0.1   // 0.14.12: 0,3 s congelava a volta tele→principal (iPhone desiste da tele de perto)
@@ -276,7 +277,9 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       lensColorSwitch(pf.buffer, buffer, pts: pts)   // cor/luz: em TODA troca (parado ou andando)
       // 0.14.12: a tela decide NA HORA (herda o enquadramento ou começa a cauda pela previsão), medindo ou não — sem segurar quadro
       if lightPreview {
-        let up = LensID.name(pf.buffer) == "ultra" && LensID.name(buffer) == "wide" && switchStep >= 0.999
+        // 0.14.15: os 2,96% foram medidos em trocas NO MOVIMENTO do clique; troca atrasada com o zoom parado (velocidade 0)
+        // não tem esse pulo (lembrado 1,0037) — compensar ali deixava a principal 3% menor que a ultra
+        let up = LensID.name(pf.buffer) == "ultra" && LensID.name(buffer) == "wide" && switchStep >= 0.999 && abs(switchSpeed) > 0.05
         let st = liveLock.switched(from: pf.id, to: sid, at: CACurrentMediaTime(), step: switchStep, prior: switchPrior, speed: switchSpeed, half: Float(0.5 / max(1, cropNow)), lensJump: up ? LiveLock.wideJumpUp : 1)
         onSwitch?(["etapa": "tela", "de": "\(pf.id)", "para": "\(sid)", "status": st, "previsto": String(format: "%.4f", switchPrior), "velocidade": String(format: "%.2f", switchSpeed)])
       }
@@ -861,7 +864,15 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     // 0.14.13 (19/12 07:15, trechos): a troca cai no ÚLTIMO quadro do movimento — dissolver o quadro velho (ultra em 9,2×, ainda
     // andando) por 0,35 s em cima da principal em 10× = imagem DUPLA desencaixada ("a posição não encaixou"). Só dissolve com o zoom
     // parado (mesmo zoom nos dois quadros); no movimento, corte seco (o movimento esconde, o salto real da lente é ~3%).
-    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid { liveXfade = parked ? (pv.image, now, Self.liveXfadeParked) : nil; liveLeft = (pv.sid, now) }
+    // 0.14.15 (19/12 23:52, trechos 02-52-13): troca ATRASADA com o zoom parado mas o celular VIRANDO (o iOS segurou a ultra em
+    // 10× por 2,6 s com assunto perto/pouca luz e só trocou no meio de uma panorâmica) = o dissolve cruzou duas cenas diferentes
+    // ("flickando", imagem dupla nos quadros 40–41). Dissolve só com o zoom parado E o celular parado (giro médio < 0,2 rad/s).
+    if let pv = prevLive, pv.sid != 0, sid != 0, pv.sid != sid {
+      let turn = pts.flatMap { MotionHub.shared.rotation(around: $0, half: 0.12) }.map { ($0.x * $0.x + $0.y * $0.y + $0.z * $0.z).squareRoot() } ?? MotionHub.shared.rotationSpeed()
+      let still = turn < Self.xfadeMaxTurn
+      liveXfade = parked && still ? (pv.image, now, Self.liveXfadeParked) : nil; liveLeft = (pv.sid, now)
+      onSwitch?(["etapa": "dissolve", "de": "\(pv.sid)", "para": "\(sid)", "zoom_parado": parked ? "sim" : "nao", "giro": String(format: "%.2f", turn), "feito": parked && still ? "dissolve" : "corte seco"])
+    }
     let fresh = image
     if let x = liveXfade {
       let a = (now - x.t0) / x.dur
