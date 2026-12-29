@@ -25,7 +25,7 @@ struct NativeCameraSettings: View {
         Picker("Velocidade do zoom", selection: Binding(get: { camera.zoomSpeed }, set: { camera.setZoomSpeed($0) })) {
           ForEach(NativeCamera.zoomSpeeds.indices, id: \.self) { i in Text(NativeCamera.zoomSpeeds[i].label).tag(i) }
         }.pickerStyle(.segmented)
-        Text("Velocidade do zoom ao tocar nas lentes (0,5 · 1 · 2 · 5), com rampa de edição (acelera e desacelera). Rápido ≈ 0,15 s.").font(.caption2)
+        Text("Velocidade do zoom ao tocar nas lentes (0,5 · 1 · 2 · 5), com speed ramp: arranca rápido, embala no meio e assenta no fim.").font(.caption2)
         Toggle("Desfoque de movimento", isOn: Binding(get: { camera.motionBlur }, set: { camera.setMotionBlur($0) }))
         if camera.motionBlur {
           Picker("Intensidade", selection: Binding(get: { camera.blurAngle }, set: { camera.setBlurAngle($0) })) {

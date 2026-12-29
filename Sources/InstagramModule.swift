@@ -83,7 +83,7 @@ final class IGLiveUplink: @unchecked Sendable {
     q.async {
       guard !self.dead else { return }
       self.queue.append(data)
-      let keepFirst = !self.initSent ? 1 : 0
+      let keepFirst = (!self.initSent || self.sending) ? 1 : 0   // o 1º da fila está subindo: não troca ele por baixo do envio
       while self.queue.count - keepFirst > 4 { self.queue.remove(at: keepFirst); self.dropped += 1 }
       self.pump()
     }
@@ -103,6 +103,7 @@ final class IGLiveUplink: @unchecked Sendable {
         else if code == 410 || code == 404 || code == 401 { self.dead = true; self.queue.removeAll(); Diag.step("ig-live-dead", ["http": code]) }
         else {
           self.retries += 1
+          if self.closed && self.retries > 25 { self.dead = true; self.queue.removeAll(); self.sendStop(); return }   // parou e a rede não voltou
           if self.retries > 3 && self.initSent { self.queue.removeFirst(); self.dropped += 1; self.retries = 0 }
           self.q.asyncAfter(deadline: .now() + 0.4) { self.pump() }
         }

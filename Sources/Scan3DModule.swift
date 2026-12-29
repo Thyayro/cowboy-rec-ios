@@ -99,6 +99,9 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
         cfg.planeDetection = [.horizontal]; cfg.videoHDRAllowed = false; cfg.isAutoFocusEnabled = true
         self.session.delegate = self; self.session.delegateQueue = self.queue
         self.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
+        // 0.15.0: a origem do mundo recomeça aqui — a marca antiga do objeto apontaria pro lugar errado
+        self.center = nil; self.floorY = nil; self.vox = [:]; self.objRadius = nil; self.objAxis = nil; self.prev = nil
+        self.publish { self.centerSet = false; self.volume = [] }
         let r = cfg.videoFormat.imageResolution
         self.publish { self.formatLabel = (self.videoMode ? "Vídeo " : "Fotos ") + "\(Int(r.width))×\(Int(r.height))\(self.highRes ? " + foto alta" : "") · \(cfg.videoFormat.framesPerSecond) qps" }
       }
@@ -128,19 +131,19 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
 
   func begin() {
     queue.async {
-      guard !self.scanning else { return }
+      guard !self.scanning, self.dir == nil else { return }   // ainda fechando o anterior
       if self.center == nil {
         self.publish { self.hint = "Primeiro marque o objeto: mira nele e toque em MARCAR" }; return
       }
       let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Scan3D", isDirectory: true)
       let d = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
       do { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) } catch { self.publish { self.hint = error.localizedDescription }; return }
-      self.dir = d; self.frames = []; self.lastShot = nil; self.vt0 = nil; self.closing = false
+      self.dir = d; self.frames = []; self.covBuf = []; self.sharpHist = []; self.lastShot = nil; self.vt0 = nil; self.closing = false
       self.nTotal = 0; self.nFast = 0; self.nBadTrack = 0; self.nBadDist = 0; self.luxN = 0; self.luxSum = 0
       self.isPaused = false; self.pauseAt = nil; self.pausedTotal = 0
       self.rayA = simd_double3x3(); self.rayB = simd_double3(0, 0, 0); self.rayN = 0
       if self.videoMode {
-        guard let f = self.session.currentFrame else { return }
+        guard let f = self.session.currentFrame else { self.dir = nil; try? FileManager.default.removeItem(at: d); return }
         let w = CVPixelBufferGetWidth(f.capturedImage), h = CVPixelBufferGetHeight(f.capturedImage)
         var falha: String?
         let ex = CowboyObjC.catching {
@@ -158,7 +161,7 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
             self.writer = wr; self.vin = inp; self.adaptor = ad
           } catch { falha = error.localizedDescription }
         }
-        if let m = falha ?? ex { self.publish { self.hint = m }; return }
+        if let m = falha ?? ex { self.dir = nil; try? FileManager.default.removeItem(at: d); self.publish { self.hint = m }; return }
       }
       self.lockCamera()
       self.publish {
@@ -178,10 +181,10 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
   /// joga fora o scan em andamento (video, fotos e poses) sem enviar nada
   func discard() {
     queue.async {
-      guard self.scanning, let d = self.dir else { return }
+      guard self.scanning, !self.closing, let d = self.dir else { return }
       self.unlockCamera()
       if let wr = self.writer { self.writer = nil; self.vin = nil; self.adaptor = nil; _ = CowboyObjC.catching { wr.cancelWriting() } }
-      self.dir = nil; self.frames = []; self.isPaused = false; self.pauseAt = nil
+      self.dir = nil; self.frames = []; self.covBuf = []; self.isPaused = false; self.pauseAt = nil
       try? FileManager.default.removeItem(at: d)
       self.publish { self.scanning = false; self.paused = false; self.hint = "Scan descartado. Marque o objeto e comece de novo" }
     }
@@ -189,12 +192,19 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
 
   func finish(_ done: @escaping @Sendable (URL?) -> Void) {
     queue.async {
-      guard self.scanning, let d = self.dir else { done(nil); return }
+      // 0.15.0: concluir duas vezes (botão + sair do app, ou o limite de 4 min) fechava o scan antes de o vídeo terminar
+      guard self.scanning, !self.closing, let d = self.dir else { done(nil); return }
+      self.closing = true
       self.unlockCamera(); self.isPaused = false
+      self.writePoses(final: true)   // já com todos os quadros; reabrir a câmera depois disso não apaga mais o centro das poses
       let n = self.frames.count, minimo = self.videoMode ? 60 : 20
-      let fecha: @Sendable () -> Void = {
+      let fecha: @Sendable (String?) -> Void = { erro in
         self.queue.async {
-          self.writePoses(final: true); self.dir = nil
+          self.dir = nil; self.closing = false
+          if let erro {   // vídeo não fechou: não manda arquivo quebrado pra fila
+            self.publish { self.scanning = false; self.paused = false; self.hint = "O vídeo do scan não fechou (\(erro)). Faça de novo" }
+            Diag.step("scan3d-video-falhou", ["erro": erro]); try? FileManager.default.removeItem(at: d); done(nil); return
+          }
           self.publish { self.scanning = false; self.paused = false; self.hint = n >= minimo ? "Scan salvo: enviando pra fila" : "Muito curto (\(n)): scan descartado" }
           if n < minimo { try? FileManager.default.removeItem(at: d); done(nil); return }
           let nota = DispatchQueue.main.sync { self.score }
@@ -208,8 +218,16 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
         self.writer = nil; let inp = self.vin; self.vin = nil; self.adaptor = nil
         self.publish { self.hint = "Fechando o vídeo…" }
         _ = CowboyObjC.catching { inp?.markAsFinished() }
-        wr.finishWriting { fecha() }
-      } else { fecha() }
+        // saiu do app no meio: pede tempo ao iOS pra terminar de fechar o vídeo
+        DispatchQueue.main.async {
+          let bg = UIApplication.shared.beginBackgroundTask(withName: "scan3d", expirationHandler: nil)
+          self.queue.async {
+            let fim: @Sendable () -> Void = { DispatchQueue.main.async { if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) } } }
+            if wr.status == .writing { wr.finishWriting { fecha(wr.status == .completed ? nil : (wr.error?.localizedDescription ?? "erro")); fim() } }
+            else { fecha(wr.error?.localizedDescription ?? "gravador parou"); fim() }
+          }
+        }
+      } else { fecha(nil) }
     }
   }
   static func stamp() -> String { let f = DateFormatter(); f.dateFormat = "dd/MM HH:mm"; return f.string(from: Date()) }
@@ -438,7 +456,7 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
         self.hint = fast ? "Mais devagar: assim borra" : (missing.isEmpty ? "Cobertura completa! Pode concluir" : "Falta a volta \(names[missing[0]]) · \(Int(seg)) s")
       }
     }
-    if n >= vfps * 240 && !closing { closing = true; finish { d in Task { @MainActor in if d != nil { Scan3DUploader.shared.kick() } } } }   // 4 min: fecha sozinho
+    if n >= vfps * 240 && !closing { finish { d in Task { @MainActor in if d != nil { Scan3DUploader.shared.kick() } } } }   // 4 min: fecha sozinho
   }
 
   static func centerSharpness(_ pb: CVPixelBuffer) -> Float {
@@ -510,7 +528,7 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
   @Published var jobs: [[String: Any]] = []
   @Published var pcOnline = false
   @Published var localPaused: Set<String> = []
-  private var running = false
+  private var running = false, again = false
   private var removed: Set<String> = []
   private var base: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Scan3D", isDirectory: true) }
 
@@ -522,18 +540,18 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
 
   func kick() {
     pending = scans().count
-    guard !running else { return }
-    running = true
+    guard !running else { again = true; return }   // 0.15.0: scan novo (ou despausado) durante um envio ficava parado até reabrir o app
+    running = true; again = false
     Task {
-      defer { running = false; pending = scans().count }
+      defer { running = false; pending = scans().count; if again { kick() } }
       for d in scans() {
         if let j = jobOf(d), localPaused.contains(j) || removed.contains(j) { continue }
         var tries = 0
         while true {
           do { try await upload(d); break } catch {
-            if (error as? Scan3DError)?.msg == "parado" { break }
+            if (error as? Scan3DError)?.msg == "parado" || !FileManager.default.fileExists(atPath: d.appendingPathComponent("meta.json").path) { break }
             tries += 1; status = "Envio parado: \(error.localizedDescription). Tentando de novo…"
-            if tries > 20 { return }
+            if tries > 20 { again = false; return }
             try? await Task.sleep(nanoseconds: UInt64(min(60, 3 * tries)) * 1_000_000_000)
           }
         }
@@ -568,6 +586,7 @@ final class Scan3DCamera: NSObject, ObservableObject, ARSessionDelegate, @unchec
       while off < sizes[i] {
         try h.seek(toOffset: UInt64(off))
         let chunk = h.readData(ofLength: 8 << 20)
+        if chunk.isEmpty { throw Scan3DError("não li o arquivo \(name) no iPhone") }   // sem isto o envio girava pra sempre no mesmo ponto
         if localPaused.contains(job) || removed.contains(job) { status = ""; throw Scan3DError("parado") }
         let (c, o) = try await Scan3DAPI.request("/api/jobs/\(job)/files/\(i)?offset=\(off)", method: "PUT", body: chunk)
         guard c == 200 || c == 409, let got = (o as? [String: Any])?["got"] as? Int else { throw Scan3DError("pedaço recusado (\(c))") }
@@ -735,6 +754,7 @@ struct Scan3DView: View {
   @State private var suporte = false
   @State private var bigVolume = false
   @State private var confirmDiscard = false
+  @State private var wentBackground = false
   private let gold = Color(red: 1, green: 0.8, blue: 0)
   private let red = Color(red: 1, green: 0.23, blue: 0.19)
 
@@ -767,8 +787,9 @@ struct Scan3DView: View {
     .onDisappear { camera.close() }
     .onChange(of: mode) { _, m in camera.mode = m }   // 0.14.0: a dica do MARCAR já sabe se é Régua mm
     .onChange(of: phase) { _, p in
-      if p == .background { if camera.scanning { camera.finish { _ in } }; camera.close() }
-      else if p == .active { camera.start(); up.kick() }
+      if p == .background { wentBackground = true; if camera.scanning { camera.finish { _ in } }; camera.close() }
+      // só religa se saiu mesmo do app: abrir a Central de Controle no meio do scan zerava a origem das poses
+      else if p == .active { if wentBackground { wentBackground = false; camera.start() }; up.kick() }
     }
   }
 

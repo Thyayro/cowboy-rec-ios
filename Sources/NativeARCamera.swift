@@ -100,6 +100,7 @@ final class NativeARCamera: NSObject, ObservableObject, ARSessionDelegate, AVCap
       if frame.timestamp-lastUI>=0.25 { lastUI=frame.timestamp;publish { self.tracking=quality;self.ready=quality=="normal";self.planeCount=frame.anchors.filter{$0 is ARPlaneAnchor}.count } }
       return
     }
+    if let w=writer,w.status == .failed { finish();return }   // disco cheio/encoder caiu: avisa na hora em vez de fingir que grava
     guard let writer,writer.status == .writing,let input=videoInput,let adaptor,input.isReadyForMoreMediaData else { dropped+=1;return }
     if started == nil { started=frame.timestamp }
     let t=frame.timestamp-started!
