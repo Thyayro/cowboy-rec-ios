@@ -59,8 +59,12 @@ final class NoiseReducer: @unchecked Sendable {
       for k in 1..<(n / 2) { p[k] = rp[k] * rp[k] + ip[k] * ip[k] }
       // ruído: desce rápido até o mínimo, sobe devagar (~2 dB/s) — fala não "puxa" a estimativa
       for k in 0...(n / 2) {
-        if c.frames == 0 || p[k] < c.noise[k] { c.noise[k] = c.frames == 0 ? p[k] : 0.8 * c.noise[k] + 0.2 * p[k] }
+        // os 3 primeiros quadros só têm um pedaço do som (anel enchendo): a estimativa começa do 1º quadro cheio — antes ela
+        // nascia perto de zero e levava ~40 s pra subir (o redutor quase não agia no começo). Piso: silêncio digital não zera.
+        if c.frames < 3 { c.noise[k] = p[k] }
+        else if p[k] < c.noise[k] { c.noise[k] = 0.8 * c.noise[k] + 0.2 * p[k] }
         else { c.noise[k] *= 1.005 }
+        if c.noise[k] < 1e-7 { c.noise[k] = 1e-7 }
       }
       c.frames += 1
       var g = [Float](repeating: 1, count: n / 2 + 1)

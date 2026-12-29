@@ -372,6 +372,12 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   private var fxLines = 0
   private var lastFileFrame: (pixel: CVPixelBuffer, sid: Int, geo: SwitchGeometry)?
   private var fileXF: (pixel: CVPixelBuffer, t0: Double, geo: SwitchGeometry)?
+  // 0.15.0: troca de lente sem pulo NO ARQUIVO (FileLead decide, FrameWarp reenquadra; fora da troca o quadro passa intacto)
+  private let fileLead = FileLead()
+  private lazy var frameWarp = FrameWarp()
+  private var fileLast: (pixel: CVPixelBuffer?, sid: Int, rank: Int?)?
+  private var fileUnder: CVPixelBuffer?
+  private var fileNotes: [String] = []
   private var writerStall = 0
   func setZoomSpeed(_ v: Int) { zoomSpeed = max(0, min(2, v)); UserDefaults.standard.set(zoomSpeed, forKey: "zoomSpeed"); Diag.step("fx", ["zoom": Self.zoomSpeeds[zoomSpeed].label], send: false) }
   func setMotionBlur(_ on: Bool) { motionBlur = on; UserDefaults.standard.set(on, forKey: "motionBlur"); syncEffects() }
@@ -455,6 +461,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   // parar na hora: o toque derruba a gravação imediatamente (quadros que chegarem depois não entram)
   private let stopLock = NSLock()
   private var stopRequested = false
+  private var stopCount = 0   // quantas vezes o PARAR foi pedido (stopLock)
   // medidor de áudio: pico por canal (dBFS), atualizado ~20×/s, gravando ou não
   @Published var audioLevels: [Float] = [-80]
   @Published var audioPeakHold: [Float] = [-80]
@@ -481,6 +488,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       MotionHub.shared.start()
       observeSession()
       queue.async {
+        self.wanted = true
         do {
           if !self.configured { try self.guarded { try self.configure() } }
           else if self.reapplyAfterPhoto {
@@ -511,7 +519,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
     nc.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
       Diag.step("session-resumed")
-      self?.queue.async { guard let self else { return }; if !self.session.isRunning { self.session.startRunning() }; self.publish { self.ready = self.session.isRunning } }
+      self?.queue.async { guard let self, self.wanted else { return }; if !self.session.isRunning { self.session.startRunning() }; self.publish { self.ready = self.session.isRunning } }
     }
     nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] n in
       let err = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "?"
@@ -519,8 +527,10 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       self?.retryRunning(0)
     }
   }
+  private var wanted = false   // fila `queue`: a câmera de vídeo deve estar aberta?
   private func retryRunning(_ n: Int) {
     queue.asyncAfter(deadline: .now() + 0.5) {
+      guard self.wanted else { return }   // fechada de propósito (foto, scan, fundo): não religa a câmera sozinha
       guard !self.session.isRunning else { self.publish { self.ready = true }; return }
       self.session.startRunning()
       if self.session.isRunning { Diag.step("session-restarted", ["tries": n + 1]); self.publish { self.ready = true } }
@@ -734,7 +744,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       }
       renderer.blurHot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
       lastPrimary = nil
-      zoomDriver.lead = renderer.lead
+      zoomDriver.lead = renderer.lead; zoomDriver.fileLead = fileLead; renderer.fileLead = fileLead
       zoomDriver.leadOn = { [weak self] in self?.renderer.leading ?? false }
       renderer.contentZoom = { [weak self] t in self?.zoomDriver.zoomSet(until: t) }
       renderer.digitalNow = { [weak self] in self?.zoomDriver.digital ?? 1 }
@@ -1429,9 +1439,11 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     let fxLive = motionBlur && !fxRender && !masterOn, fxRend = motionBlur && fxRender && !masterOn, fxDeg = blurAngle   // 0.13.8: modo mestre sem efeitos
     let mistL = Mist.level(mistLevel)
     let horizon: Double? = rotation.map { Double($0.videoRotationAngleForHorizonLevelCapture) }   // lido na thread principal
+    stopLock.lock(); let myStop = stopCount; stopLock.unlock()
     queue.async {
       guard self.configured, self.session.isRunning, !self.isRecording, let cam = self.device else { return }
       do {
+        _ = self.frameWarp   // prepara a GPU aqui, fora da fila dos quadros
         Diag.step("record-tap", ["codec": self.requestedCodec.rawValue, "fmt": self.selectedProfile.label, "log": self.requestedLog])
         if self.idleSlow {
           self.idleSlow = false
@@ -1506,7 +1518,9 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             self.fileBlur = fxLive && baker != nil; self.fxLogOn = false; self.fxBuffer = ""; self.fxLines = 0; self.lastFileFrame = nil; self.fileXF = nil; self.writerStall = 0
             RecGate.begin(nil, strict: self.masterOn); self.pressureMax = self.pressureLevel; self.capDiagN = 0
             self.writer = writer; self.recCid = nil; self.recOwner = owner; self.recStart = nil; self.recAngle = angle; self.recFront = isFront; self.thumbDone = false; self.gyro = nil; self.elapsedMs = 0
+            self.beginFileLead()
             self.publish { self.recording = true; self.finishing = false; self.elapsed = 0; self.droppedFrames = 0 }
+            self.stopIfAsked(since: myStop)
           }
           return
         }
@@ -1548,7 +1562,9 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
           self.writer = writer; self.recCid = cid; self.recStart = nil; self.recAngle = angle; self.recFront = isFront; self.thumbDone = false; self.gyro = gyro; self.elapsedMs = 0
           RecGate.begin(cid, strict: self.masterOn); self.pressureMax = self.pressureLevel; self.capDiagN = 0
           MotionHub.shared.attach(gyro)
+          self.beginFileLead()
           self.publish { self.recording = true; self.finishing = false; self.elapsed = 0; self.droppedFrames = 0 }
+          self.stopIfAsked(since: myStop)
         }
       } catch {
         Diag.step("record-fail", ["err": error.localizedDescription])
@@ -1632,8 +1648,33 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }   // Apple Log: a etiqueta de cor vem dos próprios quadros (o escritor copia)
     return (settings, bake ? "manual-709" : "manual")
   }
+  private func beginFileLead() {   // fila dos quadros
+    fileLast = nil; fileUnder = nil; fileNotes = []; frameWarp?.resetCounters(); fileLead.reset(on: frameWarp != nil)
+  }
+  // o PARAR chegou enquanto a gravação ainda montava (até ~0,5 s): antes ele se perdia e o iPhone seguia gravando
+  private func stopIfAsked(since n: Int) {
+    stopLock.lock(); let asked = stopCount != n; stopLock.unlock()
+    if asked { Diag.step("parar-durante-inicio"); stopRecording() }
+  }
+  // o quadro como vai pro arquivo: na troca de lente, no mesmo enquadramento (posição e tamanho seguem sem degrau)
+  private func fileFrame(_ sample: CMSampleBuffer) -> CMSampleBuffer {
+    guard let warp = frameWarp, let pb = CMSampleBufferGetImageBuffer(sample) else { return sample }
+    let p = CMSampleBufferGetPresentationTimeStamp(sample).seconds, sid = LensID.of(pb), prev = fileLast
+    let name = LensID.name(pb), rank = PreviewRenderer.lensRank(name) ?? (prev?.sid == sid ? prev?.rank : nil)
+    let ct = p + ZoomLead.contentLag, z = zoomDriver.zoomSet(until: ct) ?? Double(device?.videoZoomFactor ?? 1)
+    let out = fileLead.frame(t: ct, sid: sid, rank: rank, prevRank: prev.flatMap { $0.sid != sid ? $0.rank : nil }, zoom: z,
+      floor: name == "tele" ? renderer.teleSwitchRaw : (name == "wide" ? renderer.wideSwitchRaw : 0)) { guess, known in
+      guard let old = prev?.pixel, let a = ZoomImage.thumb(old), let b = ZoomImage.thumb(pb) else { return nil }
+      return LensJump.measure(ref: a, img: b, guess: guess, known: known)
+    }
+    if let n = out.note { fileUnder = prev?.pixel; if fileNotes.count < 24 { fileNotes.append(n) } }
+    if out.under == nil && out.note == nil { fileUnder = nil }
+    fileLast = (fileLead.wantsKeep(p, late: CACurrentMediaTime() - p) ? pb : nil, sid, rank)
+    if out.g.isIdentity { return sample }
+    return warp.warp(sample, g: out.g, old: fileUnder, under: out.under) ?? sample
+  }
   func stopRecording() {
-    stopLock.lock(); stopRequested = true; stopLock.unlock()
+    stopLock.lock(); stopRequested = true; stopCount += 1; stopLock.unlock()
     publish { if self.recording { self.recording = false; self.finishing = true } }
     dataQueue.async {
       guard let writer = self.writer else { self.publish { self.finishing = false }; return }
@@ -1644,6 +1685,10 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       self.applyIdleRate()
       if let b = self.recBaker, b.failures > 0 { Diag.step("bake-failures", ["n": b.failures, "err": b.lastError]) }
       self.recBaker = nil
+      if let w = self.frameWarp, w.done + w.failures > 0 || !self.fileNotes.isEmpty {
+        Diag.step("arquivo-troca-lente", ["quadros": w.done, "falhas": w.failures, "erro": w.lastError, "ms_max": String(format: "%.1f", w.worstMs), "trocas": self.fileNotes.joined(separator: " ;; ")])
+      }
+      self.fileLead.reset(on: false); self.fileLast = nil; self.fileUnder = nil; self.fileNotes = []
       let fx = self.fxBuffer, fxN = self.fxLines
       self.fxBuffer = ""; self.fxLines = 0; self.fileBlur = false; self.fxLogOn = false; self.lastFileFrame = nil; self.fileXF = nil
       if let file = writer.fileURL {
@@ -1679,6 +1724,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   func close(_ completion: (@Sendable () -> Void)? = nil) {
     stopRecording()
     queue.async {
+      self.wanted = false
       self.telemetry?.cancel(); self.telemetry = nil
       if self.session.isRunning { self.session.stopRunning() }
       self.publish { self.ready = false; completion?() }
@@ -1744,7 +1790,8 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     // 0.13.5 — GRAVAÇÃO BLINDADA: sem conversão no iPhone, o mestre ProRes e o arquivo recebem o quadro ANTES de qualquer
     // conta da tela (troca de lente, medidas). A tela pode pular quadro; o arquivo não.
     let early = recBaker == nil && writer != nil && !halt && !cadenceWait
-    if early, let writer { proRec?.appendVideo(sampleBuffer); writer.appendVideo(sampleBuffer) }
+    let toFile = writer != nil && !halt && !cadenceWait ? fileFrame(sampleBuffer) : sampleBuffer
+    if early, let writer { proRec?.appendVideo(toFile); writer.appendVideo(toFile) }
     if metaScoutStab > 0 && !early { scoutMeta(sampleBuffer, fast: false) }
     // 0.13.8: gravando com a tela sem atraso e sem conversão, o quadro 4K não serve à tela — não segura buffer nem faz conta
     if let pixel, !(early && renderer.lightPreview) { renderer.push(pixel, pts: pts.seconds) }
@@ -1757,26 +1804,27 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
     // troca de lente com o zoom parado (0.9.0): dissolve curto do último quadro da lente velha, em vez de ampliar/desampliar
     let sidNow = pixel.map { LensID.of($0) } ?? 0
-    let geoNow = recBaker != nil ? renderer.fileSwitchGeometry(pixel, pts: pts.seconds) : .identity   // só a conversão no iPhone usa
-    if recBaker != nil, let lf = lastFileFrame, lf.sid != 0, sidNow != 0, lf.sid != sidNow, abs(renderer.contentZoomSpeed(at: pts.seconds)) < 0.4 { fileXF = (lf.pixel, pts.seconds, lf.geo) }
+    let led = frameWarp != nil   // a troca já vem resolvida no próprio quadro: sobra só o zoom digital da ultra
+    let geoNow = recBaker == nil ? .identity : (led ? renderer.fileDigital(at: pts.seconds) : renderer.fileSwitchGeometry(pixel, pts: pts.seconds))   // só a conversão no iPhone usa
+    if recBaker != nil, !led, let lf = lastFileFrame, lf.sid != 0, sidNow != 0, lf.sid != sidNow, abs(renderer.contentZoomSpeed(at: pts.seconds)) < 0.4 { fileXF = (lf.pixel, pts.seconds, lf.geo) }
     var xfOld: CVPixelBuffer?, xfBlend: Float = 0, xfGeo = SwitchGeometry.identity
     if let x = fileXF {
       let a = (pts.seconds - x.t0) / PreviewRenderer.xfadeDur
       if a >= 1 || a < 0 { fileXF = nil } else { xfOld = x.pixel; xfBlend = Float(1 - a * a * (3 - 2 * a)); xfGeo = x.geo }
     }
-    if let pixel, recBaker != nil { lastFileFrame = (pixel, sidNow, geoNow) }
+    if let pixel, recBaker != nil, !led { lastFileFrame = (pixel, sidNow, geoNow) }
     var baked: CMSampleBuffer?
     if let recBaker {
-      baked = recBaker.convert(sampleBuffer, match: lensMatch?.correction(at: pts.seconds, lens: pixel.flatMap { LensID.name($0) }) ?? .identity, geo: geoNow,
+      baked = recBaker.convert(toFile, match: lensMatch?.correction(at: pts.seconds, lens: pixel.flatMap { LensID.name($0) }) ?? .identity, geo: geoNow,
         blur: fileBlur ? blur : .none, stages: stages, old: xfOld, blend: xfBlend, oldGeo: xfGeo, mist: recMist,
         shading: (Float(LensShading.k(lens: pixel.flatMap { LensID.name($0) })), Float(renderer.frameZoom?(pts.seconds) ?? zoomDriver.lastSet?.1 ?? 1)))
       if baked == nil { return }   // quadro que não converteu é descartado (nunca entra Log no meio do Rec.709)
     }
     if !early {
-      proRec?.appendVideo(sampleBuffer)   // mestre ProRes: quadro do sensor como chegou (Log 10 bits), nunca o convertido
-      writer.appendVideo(baked ?? sampleBuffer)
+      proRec?.appendVideo(toFile)   // mestre ProRes: quadro do sensor (Log 10 bits), nunca o convertido
+      writer.appendVideo(baked ?? toFile)
     }
-    if let lw = liveWriter, pts.seconds - liveLastPTS >= 1.0 / 30 - 0.004 { liveLastPTS = pts.seconds; lw.appendVideo(baked ?? sampleBuffer) }   // live: 30 qps
+    if let lw = liveWriter, pts.seconds - liveLastPTS >= 1.0 / 30 - 0.004 { liveLastPTS = pts.seconds; lw.appendVideo(baked ?? toFile) }   // live: 30 qps
     if recStart == nil, writer.started { recStart = pts; gyro?.begin(at: pts.seconds); capDropBase = capDrop; capLateBase = capLate; capNoBufBase = capNoBuf }
     if fxLogOn, blur.active, let s = recStart { fxBuffer += MotionBlur.line(t: (pts - s).seconds, blur, stages: stages); fxLines += 1 }
     // gravador sem soltar pedaço nenhum (0.9.0): diagnóstico e, se o áudio não entra, fecha a faixa de áudio pro vídeo seguir

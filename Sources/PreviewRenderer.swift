@@ -72,6 +72,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   let liveLock = LiveLock()
   // CLIQUE NA TELA SEM ATRASO (0.15.0, ver ZoomLead): curva própria da tela, posição da lente nova medida na hora da troca
   let lead = ZoomLead()
+  weak var fileLead: FileLead?
   var contentZoom: ((Double) -> Double?)?
   private var fastLead = ZoomLead.Out()
   private var leadOld: CVPixelBuffer?   // último quadro da lente velha (completa a borda enquanto a sobra some)
@@ -329,6 +330,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       }
       if let n = out.note { keep = prevFast?.buffer; onSwitch?(["etapa": "tela-0.15", "de": "\(prevFast?.id ?? 0)", "para": "\(sid)", "status": n, "ms": String(format: "%.0f", (CACurrentMediaTime() - tIn) * 1000)]) }
     }
+    if let pf = prevFast, pf.id != sid, pf.id != 0, sid != 0, let fl = fileLead {
+      fl.hint(at: pts)
+      if out.note != nil { fl.learn(lead.learned, crop: cropNow) }
+    }
     lock.lock()
     if frozen { lock.unlock(); return }
     fastLead = out
@@ -532,6 +537,10 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   }
   // desfoque do quadro captado em p — a MESMA conta pra tela e arquivo (o arquivo chama da fila dos quadros): zoom do
   // conteúdo (registro da tela, adiantado como o resto da ampliação) × digital, giro suavizado e distância focal do quadro
+  func fileDigital(at pts: Double) -> SwitchGeometry {   // zoom digital da ultra no arquivo
+    let d = Float(max(1, digitalAt?(pts) ?? 1))
+    return d > 1.0005 ? SwitchGeometry(s: d, tx: 0, ty: 0, exact: true) : .identity
+  }
   func contentZoomSpeed(at p: Double) -> Double {   // d ln(zoom)/dt do conteúdo do quadro captado em p (só o aparelho)
     let h = 1.0 / 60
     lock.lock(); let a = zoomAt(p + Self.contentLead - h), b = zoomAt(p + Self.contentLead + h); lock.unlock()

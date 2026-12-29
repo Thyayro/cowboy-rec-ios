@@ -158,6 +158,9 @@ final class ZoomLead: @unchecked Sendable {
   private var par: (x: Float, y: Float, t: Double)?   // paralaxe ultra→principal: deslocamento ÷ zoom bruto
   private var stuck = false        // o último clique chegou sem a principal entrar: não adianta a posição
   private var crossed = false
+  // ARQUIVO (FileLead): nada fica deslocado depois da troca (keeps = false) e a sobra de uma troca com o zoom parado some em `calm` s
+  var keeps = true
+  var calm = 0.0
   func reset() { lock.lock(); plan = nil; t0 = nil; last = nil; held = SwitchGeometry(exact: true); heldStart = held; rest = nil; old = nil; stuck = false; lock.unlock() }
   // clique/pinça no meio de outro clique: o que está na tela vira sobra que some suave (sem degrau)
   private func interrupt() {
@@ -167,6 +170,9 @@ final class ZoomLead: @unchecked Sendable {
   func begin(_ p: ClickZoom) { lock.lock(); interrupt(); plan = p; t0 = nil; heldStart = held; crossed = false; lock.unlock() }
   func started(at t: Double) { lock.lock(); if plan != nil { t0 = t }; lock.unlock() }
   func cancel() { lock.lock(); interrupt(); plan = nil; t0 = nil; lock.unlock() }
+  // paralaxe medida em outro lugar (a saída rápida vê a troca antes de o quadro do arquivo chegar)
+  func learn(x: Float, y: Float, t: Double) { lock.lock(); if par == nil || t > par!.t { par = (x, y, t) }; lock.unlock() }
+  var learned: (x: Float, y: Float, t: Double)? { lock.lock(); defer { lock.unlock() }; return par }
   var parallax: (x: Float, y: Float)? { lock.lock(); defer { lock.unlock() }; return par.map { ($0.x, $0.y) } }
   var used: Float { lock.lock(); defer { lock.unlock() }; guard let g = last?.g else { return 0 }; return max(0, max(abs(g.tx), abs(g.ty)) - max(0, g.s - 1) / 2) }
   static func inverse(_ g: SwitchGeometry) -> SwitchGeometry { SwitchGeometry(s: 1 / g.s, tx: -g.tx / g.s, ty: -g.ty / g.s, exact: true) }
@@ -190,13 +196,14 @@ final class ZoomLead: @unchecked Sendable {
     var want = zc, w = 1.0, active = false
     if let p = plan {
       let u = t0.map { t - $0 } ?? 0
-      want = p.screen(u); active = u < p.total + 0.05
+      want = keeps || p.upCross || p.downCross ? p.screen(u) : zc; active = u < p.total + 0.05   // arquivo: só mexe em clique que troca de lente
       w = Self.smooth(log(want / p.z0) / log(p.z1 / p.z0))
       if !active {
         let late = p.upCross && !crossed && rank == 0
         if late { stuck = true }
         plan = nil; t0 = nil; want = zc
-        held = late && rest == nil ? (last?.g ?? SwitchGeometry(exact: true)) : SwitchGeometry(exact: true); heldStart = held
+        if late && !keeps && rest == nil, let l = last, !l.g.isIdentity { rest = (l.g, l.t, max(Self.settle, calm)) }
+        held = keeps && late && rest == nil ? (last?.g ?? SwitchGeometry(exact: true)) : SwitchGeometry(exact: true); heldStart = held
       }
     }
     // descendo: antes do limite da lente a tela freia (sem parada seca) até a ultra entrar
@@ -234,12 +241,12 @@ final class ZoomLead: @unchecked Sendable {
       let step = active && plan?.downCross != true ? want / max(1e-6, l.want) : 1
       stepAtSwitch = step
       let now = SwitchPlan.compose(Self.scale(step), seen)
-      if !active && Self.covers(now, half: half) && abs(log(now.s)) < 0.12 { held = now; heldStart = now; rest = nil }
+      if keeps && !active && Self.covers(now, half: half) && abs(log(now.s)) < 0.12 { held = now; heldStart = now; rest = nil }
       else {
         if !active { held = SwitchGeometry(exact: true); heldStart = held }
         let r = SwitchPlan.compose(now, Self.inverse(target()))
         let left = plan.flatMap { p in t0.map { p.screenT - (t - $0) } } ?? 0
-        rest = (r, t, max(Self.settle, left))
+        rest = (r, t, max(active ? Self.settle : max(Self.settle, calm), left))
       }
       old = (g, zc)
       out.note = String(format: "%@ %.3f %+.3f %+.3f ncc %.2f margem %.2f | palpite %.3f %+.3f %+.3f | zoom %.2f tela %.2f | sobra %.3f %+.3f %+.3f",

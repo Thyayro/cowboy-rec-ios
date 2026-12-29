@@ -14,11 +14,18 @@ struct Sim {
   var z = 1.0, sid = 1, t = 100.0, crossedAt: Double?
   struct Row { let t: Double; let sid: Int; let a: Double; let cx: Double; let cy: Double; let g: SwitchGeometry; let under: Bool; let speed: Double; let bare: Bool }
   // um clique inteiro + folga; devolve o que a tela mostrou em cada quadro
-  mutating func click(_ lead: ZoomLead, to: Double, extra: Double = 0.5, stopAt: Double = 99) -> [Row] {
-    let c = ClickZoom(from: z, to: to, dur: ClickZoom.refTotal, wideSwitch: 2, lead: true)
-    lead.begin(c)
+  // arquivo: comandos na hora, quadros 0,45 s depois (estabilização), medida nos próprios quadros
+  mutating func clickFile(_ f: FileLead, to: Double, extra: Double = 1.6, lead: Bool = true) -> [Row] {
+    f.begin(ClickZoom(from: z, to: to, dur: ClickZoom.refTotal, wideSwitch: 2, lead: lead), at: t)
+    return click(f.lead, to: to, extra: extra, file: f, curveLead: lead)
+  }
+  mutating func click(_ lead: ZoomLead, to: Double, extra: Double = 0.5, stopAt: Double = 99, file: FileLead? = nil, curveLead: Bool = true) -> [Row] {
+    let c = ClickZoom(from: z, to: to, dur: ClickZoom.refTotal, wideSwitch: 2, lead: curveLead)
+    if file == nil { lead.begin(c) }
+    let half: Float = file == nil ? self.half : 0.5
     var rows: [Row] = []; let dt = 1 / fps, t0 = t
-    lead.started(at: t0 + dt - 1.0 / 60 + ZoomLead.contentLag)
+    let st = t0 + dt - 1.0 / 60 + ZoomLead.contentLag
+    if let file { file.started(at: st) } else { lead.started(at: st) }
     var content = z, prevZ = z, prevSid = sid
     while t - t0 < min(stopAt, c.total + extra) {
       let next = c.device(t - t0 + 1.0 / 60)
@@ -28,13 +35,16 @@ struct Sim {
       let real = sid == 2 ? max(2, content) : content
       let from = prevSid, oldReal = prevZ, now = sid
       let sx = q.x, sy = q.y, nm = noMeasure
-      let out = lead.frame(t: t + ZoomLead.contentLag, sid: sid, rank: sid - 1, prevRank: from - 1, zoom: content, floor: sid == 2 ? 2 : 0, half: half) { _, _ in
+      let measure: (SwitchGeometry, Bool) -> LensJump.Result? = { _, _ in
         if nm { return nil }
         // ultra: p = z·X; principal: p = 1,0296·z·(X − q)
         let ja = from == 2 ? 1.0296 : 1, jb = now == 2 ? 1.0296 : 1
         let s = oldReal * ja / (real * jb), d = (from == 2 ? -1.0 : 0) - (now == 2 ? -1.0 : 0)
         return LensJump.Result(g: SwitchGeometry(s: Float(s), tx: Float(oldReal * ja * sx * d), ty: Float(oldReal * ja * sy * d), exact: true), ncc: 0.95, margin: 0.3)
       }
+      let ct = t + ZoomLead.contentLag, fl = sid == 2 ? 2.0 : 0
+      let out = file?.frame(t: ct, sid: sid, rank: sid - 1, prevRank: from == sid ? nil : from - 1, zoom: content, floor: fl, measure: measure)
+        ?? lead.frame(t: ct, sid: sid, rank: sid - 1, prevRank: from - 1, zoom: content, floor: fl, half: half, measure: measure)
       let j = sid == 2 ? 1.0296 : 1, off = sid == 2 ? 1.0 : 0
       let a = Double(out.g.s) * real * j
       let cx = q.x * off - Double(out.g.tx) / a, cy = q.y * off - Double(out.g.ty) / a   // ponto da cena no centro da tela
@@ -112,6 +122,25 @@ func image(_ f: (Double, Double) -> Double) -> [Float] {
       check(j < 0.2 && pj < lim, String(format: "clique no meio de outro%@: degrau de zoom %.1f%%, posição %.1f%%", tag, j * 100, pj * 100))
       check(b.last!.g.isIdentity || b.last!.sid == 2, "clique no meio de outro" + tag + ": termina na lente pura")
     }
+    print("== ARQUIVO GRAVADO")
+    for fps in [30.0, 60.0] {
+      let lim = fps == 30 ? 0.085 : 0.045, tag = String(format: " (%.0f qps)", fps)
+      let f = FileLead(); f.reset(on: true); var s = Sim(); s.fps = fps
+      f.learn((0.025, 0.002, s.t), crop: 1)   // a saída rápida mediu antes
+      report("ARQUIVO ida 0,5→5" + tag, s.clickFile(f, to: 10), maxPos: lim, up: true, show: fps == 30)
+      report("ARQUIVO volta 5→0,5" + tag, s.clickFile(f, to: 1), maxPos: lim, up: false, show: fps == 30)
+      s.gap = 0.9
+      report("ARQUIVO ida com a lente atrasada" + tag, s.clickFile(f, to: 10, extra: 2), maxPos: lim, up: true, show: false)
+      s.gap = 0.3
+      report("ARQUIVO volta com a tela estabilizada" + tag, s.clickFile(f, to: 1, lead: false), maxPos: lim, up: false, show: false)
+      let g = FileLead(); g.reset(on: true); var n = Sim(); n.fps = fps
+      report("ARQUIVO 1ª ida sem paralaxe conhecida" + tag, n.clickFile(g, to: 10), maxPos: lim, up: true, show: false)
+      var m = Sim(); m.fps = fps; m.z = 4; m.sid = 2
+      let h = FileLead(); h.reset(on: true)
+      check(m.clickFile(h, to: 8).allSatisfy { $0.g.isIdentity }, "ARQUIVO 2→4 na mesma lente" + tag + ": nenhum quadro mexido")
+    }
+    let k = FileLead(); k.reset(on: true); k.hint(at: 50)
+    check(k.wantsKeep(49.95, late: 0.5) && !k.wantsKeep(49, late: 0.5) && k.wantsKeep(49, late: 0.03), "ARQUIVO: só guarda o quadro da lente velha na hora da troca")
     print("== medida do pulo (imagem sintética)")
     func tex(_ x: Double, _ y: Double) -> Double {
       var v = 0.5

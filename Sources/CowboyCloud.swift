@@ -57,9 +57,14 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
     let bytes = try files.reduce(0) { $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
     guard bytes < 256 * 1024 * 1024 else { throw CloudError.message("Fila local cheia. Retome os envios antes de gravar") }
   }
-  func refresh() async {
+  private static func readCookie() async -> String {
     let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-    cookie = cookies.filter { $0.name == "ce_sess" && $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")) == Self.origin.host }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    return cookies.filter { $0.name == "ce_sess" && $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")) == Self.origin.host }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+  }
+  func refresh() async {
+    cookie = await Self.readCookie()
+    // app recém-aberto: o WebKit às vezes ainda não carregou os cookies — com conta lembrada, confere de novo antes de sair dela
+    for _ in 0..<4 where cookie.isEmpty && email != nil { try? await Task.sleep(nanoseconds: 500_000_000); cookie = await Self.readCookie() }
     guard !cookie.isEmpty else { forget(); status = "Entre com a mesma conta usada no Rec web"; return }
     do {
       let me = try await request("/api/me", cookie: cookie, timeout: 10)
@@ -112,7 +117,9 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
       let me = try await request("/api/me", cookie: credential)
       guard me["email"] as? String == owner else { throw CloudError.message("Conta mudou; entre novamente") }
       let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-      for metadata in files.filter({ $0.pathExtension == "json" }).sorted(by: { $0.path < $1.path }) {
+      var failed: String?
+      for metadata in files.filter({ $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".ar.json") }).sorted(by: { $0.path < $1.path }) {
+       do {
         var item = try JSONDecoder().decode(Pending.self, from: Data(contentsOf: metadata))
         guard item.owner == owner else { continue }
         let video = directory.appendingPathComponent(item.cid + ".mov")
@@ -155,8 +162,12 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
         try FileManager.default.removeItem(at: metadata)
         try FileManager.default.removeItem(at: video)
         if item.hasAR == true { try? FileManager.default.removeItem(at:directory.appendingPathComponent(item.cid+".ar.json")) }
+       } catch let e as CloudError {
+         if case .auth = e { throw e }
+         failed = e.localizedDescription   // um vídeo recusado não segura os outros (rede/login caídos param tudo, no catch de fora)
+       } catch let e where !(e is URLError) { failed = e.localizedDescription }
       }
-      status = "Envios concluídos · \(owner)"
+      status = failed.map { "Envio pendente: \($0). Toque em Retomar." } ?? "Envios concluídos · \(owner)"
       if queueRevision != revision { Task { await resume() } }
     } catch { status = "Envio pendente: \(error.localizedDescription). Toque em Retomar." }
   }

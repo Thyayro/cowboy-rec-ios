@@ -23,6 +23,7 @@ final class ZoomDriver: @unchecked Sendable {
   private var glidePlan: (from: CGFloat, to: CGFloat, dur: Double, t0: Double?, curve: ClickZoom)?
   // tela sem atraso (0.15.0): a tela segue a própria curva do clique (ver ZoomLead)
   weak var lead: ZoomLead?
+  weak var fileLead: FileLead?   // o arquivo recebe os mesmos comandos, no horário do conteúdo de cada quadro
   var leadOn: (() -> Bool)?
   // REGISTRO DE CADA VALOR POSTO (hora exata, valor) — o zoom que um quadro carrega é o último valor posto até a hora de
   // captura dele menos a "trava" do aparelho (calibrada; ver ZoomCalibration)
@@ -91,7 +92,7 @@ final class ZoomDriver: @unchecked Sendable {
   func follow(_ factor: CGFloat) {
     lock.lock(); glideGen += 1
     guard let d = device else { lock.unlock(); return }
-    if glidePlan != nil { lead?.cancel() }
+    if glidePlan != nil { lead?.cancel(); fileLead?.cancel(at: CACurrentMediaTime()) }
     glidePlan = nil
     var z = clamp(d, factor)
     if let cur = target, gestureRef > 0 {
@@ -131,6 +132,7 @@ final class ZoomDriver: @unchecked Sendable {
     let led = lead != nil && (leadOn?() ?? false)
     let curve = ClickZoom(from: Double(from), to: Double(to), dur: old.total, wideSwitch: d.isVirtualDevice ? (sw.first ?? 0) : 0, lead: led)
     if led { lead?.begin(curve) }
+    fileLead?.begin(curve, at: CACurrentMediaTime())
     // IN e OUT usam a MESMA curva por quadro e a MESMA duração do modo.
     // A rampa nativa do OUT impunha ~0,6 s mesmo com alvo rápido (~0,15 s).
     // Nenhum recorte da prévia simula o avanço: cada passo vai à câmera real.
@@ -147,7 +149,7 @@ final class ZoomDriver: @unchecked Sendable {
   func jump(to factor: CGFloat) {
     lock.lock(); glideGen += 1; target = nil; glidePlan = nil; gestureDir = 0; gestureRef = 0; let d = device; lock.unlock()
     guard let d else { return }
-    lead?.cancel()
+    lead?.cancel(); fileLead?.cancel(at: CACurrentMediaTime())
     put(d, clamp(d, factor))
   }
   // um passo por quadro capturado (fila da saída de vídeo)
@@ -173,6 +175,7 @@ final class ZoomDriver: @unchecked Sendable {
         g.t0 = t; glidePlan = g
         // o passo posto agora aparece no PRÓXIMO quadro: a curva da tela conta dali
         lead?.started(at: t + dt - 1.0 / 60 + ZoomLead.contentLag)
+        fileLead?.started(at: t + dt - 1.0 / 60 + ZoomLead.contentLag)
       }
       // o 1º quadro do deslizamento já anda um passo (igual à rampa nativa); rampa de edição: acelera do parado e
       // desacelera até parar — cruzando lente, com a cauda da GlideCurve

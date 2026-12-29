@@ -92,8 +92,8 @@ final class ProResRecorder: @unchecked Sendable {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let take = ProResUploader.Take(cid: cid, owner: owner, flavor: flavor.label, codec: flavor.rawValue, fps: self.fps, width: width, height: height, rotation: rotation, title: title,
       recordedAt: ISO8601DateFormatter().string(from: Date()), home: home, closed: false, count: 0)
-    ProResUploader.shared.save(take)
-    cur = try make(0)
+    ProResUploader.shared.begin(take)
+    do { cur = try make(0) } catch { try? FileManager.default.removeItem(at: dir); throw error }   // recusou: não deixa tomada vazia pra trás
     _ = cur?.prestart()
   }
   private func file(_ seq: Int) -> URL { dir.appendingPathComponent(String(format: "seg_%06d.mov", seq)) }
@@ -108,7 +108,10 @@ final class ProResRecorder: @unchecked Sendable {
     prep.async {
       let w = try? self.make(seq)
       if let w { _ = w.prestart() }
-      self.queue.async { self.preparing = false; if self.stopped == nil { self.next = w } else { w?.finish { _ in } } }
+      self.queue.async { self.preparing = false; if self.stopped == nil { self.next = w } else if let w {
+        // a gravação parou enquanto este pedaço era preparado: sem apagar, o arquivo vazio segurava a tomada inteira no iPhone
+        let url = self.file(seq); w.finish { _ in try? FileManager.default.removeItem(at: url) }; try? FileManager.default.removeItem(at: url)
+      } }
     }
   }
   func appendVideo(_ s: CMSampleBuffer) {
@@ -152,7 +155,7 @@ final class ProResRecorder: @unchecked Sendable {
     let url = file(seq), fps = self.fps, cid = self.cid
     w.finish { ok in
       guard ok || FileManager.default.fileExists(atPath: url.path), let v0 = w.firstVideoPTS else {
-        try? FileManager.default.removeItem(at: url); return
+        try? FileManager.default.removeItem(at: url); ProResUploader.shared.kick(); return
       }
       let vEnd = end ?? ((w.lastVideoPTS ?? v0) + 1 / fps)
       let meta = ProResUploader.Seg(seq: seq, frames: w.vOK, dropped: w.dropped, v0: v0, vEnd: vEnd, a0: w.firstAudioPTS, samples: w.aSamples, audioSkip: w.aSkip, ok: ok)
@@ -202,6 +205,7 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
   private let lock = NSLock()
   private var running = false
   private var started = false
+  private var mine = Set<String>()   // tomadas criadas por ESTA abertura do app (a recuperação não mexe nelas)
   private let monitor = NWPathMonitor()
   private var wifi = false
   private lazy var http: URLSession = {
@@ -228,19 +232,28 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
   private func recoverOrphans() async {
     let dirs = (try? FileManager.default.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
     for d in dirs {
-      guard var t = load(d.lastPathComponent), !t.closed else { continue }
+      guard var t = load(d.lastPathComponent) else { continue }
+      lock.lock(); let own = mine.contains(t.cid); lock.unlock()
+      if own { continue }
       let files = (try? FileManager.default.contentsOfDirectory(atPath: d.path)) ?? []
-      var n = 0
+      // tomada já fechada também passa aqui: pedaço sem ficha (ou ficha ilegível) segurava a tomada pra sempre
+      for f in files.filter({ $0.hasPrefix("seg_") && $0.hasSuffix(".json") }) {
+        let j = d.appendingPathComponent(f)
+        if !files.contains(f.replacingOccurrences(of: ".json", with: ".mov")) || (try? JSONDecoder().decode(Seg.self, from: Data(contentsOf: j))) == nil { try? FileManager.default.removeItem(at: j) }
+      }
+      var n = 0, fixed = 0
       for f in files.filter({ $0.hasPrefix("seg_") && $0.hasSuffix(".mov") }).sorted() {
-        n += 1
+        n = max(n, (Int(f.dropFirst(4).dropLast(4)) ?? 0) + 1)
         let json = d.appendingPathComponent(f.replacingOccurrences(of: ".mov", with: ".json"))
         if FileManager.default.fileExists(atPath: json.path) { continue }
         let url = d.appendingPathComponent(f), seq = Int(f.dropFirst(4).dropLast(4)) ?? 0
         let dur = (try? await AVURLAsset(url: url).load(.duration)).map { $0.seconds } ?? 0
+        fixed += 1
         if !(dur > 0) { try? FileManager.default.removeItem(at: url); continue }
         let seg = Seg(seq: seq, frames: Int((dur * t.fps).rounded()), dropped: 0, v0: 0, vEnd: dur, a0: nil, samples: 0, audioSkip: 0, ok: false)
         if let data = try? JSONEncoder().encode(seg) { try? data.write(to: json, options: .atomic) }
       }
+      if t.closed { if fixed > 0 { Diag.step("prores-ficha-refeita", ["cid": t.cid, "pedacos": fixed]) }; continue }
       t.closed = true; t.count = max(t.count, n); t.note = "app fechou gravando — recuperado até o último pedaço salvo"
       save(t)
       Diag.step("prores-recuperado", ["cid": t.cid, "pedacos": n])
@@ -261,6 +274,7 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
 
   // ---- fichas (disco)
   private func takeURL(_ cid: String) -> URL { Self.root.appendingPathComponent(cid).appendingPathComponent("take.json") }
+  func begin(_ t: Take) { lock.lock(); mine.insert(t.cid); lock.unlock(); save(t) }
   func save(_ t: Take) { if let d = try? JSONEncoder().encode(t) { try? d.write(to: takeURL(t.cid), options: .atomic) } }
   func load(_ cid: String) -> Take? { (try? Data(contentsOf: takeURL(cid))).flatMap { try? JSONDecoder().decode(Take.self, from: $0) } }
   private func update(_ cid: String, _ fn: (inout Take) -> Void) { lock.lock(); defer { lock.unlock() }; guard var t = load(cid) else { return }; fn(&t); save(t) }
@@ -331,7 +345,8 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
       for f in files where f.hasSuffix(".mov") { bytes += Int64((try? d.appendingPathComponent(f).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
       total += segs.count + (t.closed && t.doneTo == nil ? 1 : 0)
       guard first == nil else { continue }
-      if let f = segs.first, let s = (try? Data(contentsOf: d.appendingPathComponent(f))).flatMap({ try? JSONDecoder().decode(Seg.self, from: $0) }) { first = (t.cid, .seg(s)) }
+      // ficha ilegível não segura as outras: pula e a próxima abertura do app refaz
+      if let s = segs.lazy.compactMap({ f in (try? Data(contentsOf: d.appendingPathComponent(f))).flatMap({ try? JSONDecoder().decode(Seg.self, from: $0) }) }).first { first = (t.cid, .seg(s)) }
       // só fecha a tomada quando não sobrou pedaço gravado sem ficha (o último ainda pode estar fechando)
       else if t.closed && t.doneTo == nil && !files.contains(where: { $0.hasSuffix(".mov") }) { first = (t.cid, .done(t)) }
     }

@@ -352,6 +352,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       }
       do {
         try await ensureServer(t, cookie: cookie)
+        guard t.m.dead == nil, t.m.take != nil else { continue }   // recusada ou nuvem cheia: já anotado, as outras seguem
         if let item = nextItem(t) {
           let (seq, data) = item
           let t0 = Date()
@@ -418,8 +419,8 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     if t.serverNext == nil {
       let (code, j) = try await call("/api/rec/take-status?take=\(t.m.take!)", cookie: cookie)
       if code == 404 || code == 410 { dead(t, "Tomada não existe mais no servidor"); return }
-      guard (200..<300).contains(code) else { throw CloudCallError.http(code) }
-      ack(t, below: j["next"] as? Int ?? 0)
+      guard (200..<300).contains(code), let next = j["next"] as? Int ?? j["chunks"] as? Int else { throw CloudCallError.http(code) }
+      ack(t, below: next)
     }
   }
   private func nextItem(_ t: Take) -> (Int, Data)? {
@@ -510,7 +511,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     spillAll()
     Diag.step("stream-nuvem-cheia", ["cid": t.m.cid, "err": why ?? ""])
     setHealth(.error, "Nuvem sem espaço — guardando no iPhone, tenta de novo sozinho")
-    try? await Task.sleep(nanoseconds: 60_000_000_000)
+    lock.lock(); t.holdUntil = Date().addingTimeInterval(60); lock.unlock()   // só esta tomada espera; a fila anda
   }
   private func save(_ t: Take) {
     lock.lock(); let m = t.m; lock.unlock()
@@ -519,9 +520,11 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   private func refreshCounters() {
     lock.lock()
     let mem = takes.reduce(0) { $0 + $1.memBytes }
-    var disk = 0
-    for t in takes { for s in t.disk { disk += (try? t.dir.appendingPathComponent(String(format: "%06d.m4s", s)).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 } }
+    let list = takes.map { ($0.dir, Array($0.disk)) }
     lock.unlock()
+    // fora da trava: com fila longa eram milhares de leituras de disco segurando quem grava
+    var disk = 0
+    for (dir, seqs) in list { for s in seqs { disk += (try? dir.appendingPathComponent(String(format: "%06d.m4s", s)).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 } }
     let total = Double(mem + disk) / 1_048_576, onDisk = Double(disk) / 1_048_576
     publish { self.pendingMB = total; self.diskMB = onDisk }
   }

@@ -227,11 +227,15 @@ final class PhotoCamera: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
 
   private func publish(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
 
+  private var openGen = 0   // fila principal: fechar antes de abrir de fato não pode deixar a câmera ligada
   func start() {
     PhotoRelease.begin()
+    openGen += 1; let gen = openGen
     let want = position
     Task {
       guard await AVCaptureDevice.requestAccess(for: .video) else { publish { self.status = "Libere a câmera nos Ajustes do iPhone" }; return }
+      let still = await MainActor.run { self.openGen == gen }
+      guard still else { return }
       queue.async {
         self.configure(want)
         if !self.session.isRunning { self.session.startRunning() }
@@ -242,6 +246,7 @@ final class PhotoCamera: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
     if let s = lastShot { DispatchQueue.global(qos: .utility).async { let t = PhotoStore.thumbnail(s.main, size: 160); self.publish { self.lastThumb = t } } }
   }
   func stop(_ done: (() -> Void)? = nil) {
+    openGen += 1; countdown = 0
     queue.async {
       if self.session.isRunning { self.session.stopRunning() }
       // 0.11.9: SOLTA a câmera. A sessão de foto ficava com a traseira como entrada depois de parar e, ao fechar, devolvia o
@@ -406,14 +411,15 @@ final class PhotoCamera: NSObject, ObservableObject, AVCapturePhotoCaptureDelega
   }
 
   // ---------------------------------------------------------------- disparo
+  private var tickGen = 0
   func shoot() {
-    guard ready, !switching else { return }
+    guard ready, !switching, countdown == 0 else { return }
     let angle = coordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
     if timer > 0 {
-      countdown = timer
+      countdown = timer; tickGen += 1; let gen = tickGen   // cancelar e disparar de novo em <1 s contava em dobro
       func tick() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-          guard self.countdown > 0 else { return }
+          guard self.countdown > 0, self.tickGen == gen else { return }
           self.countdown -= 1
           if self.countdown == 0 { self.capture(angle: self.coordinator?.videoRotationAngleForHorizonLevelCapture ?? angle) } else { tick() }
         }

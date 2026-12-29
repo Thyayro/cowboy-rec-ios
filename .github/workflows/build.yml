@@ -1,10 +1,14 @@
 name: Build iPhone unsigned
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: máquina Mac (se uma fila estiver sem vaga, usar outra)
+        default: macos-15
 jobs:
   # testes ao lado do build (mais rápido); a rodada só fica verde com os dois — release só de rodada verde
   tests:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -15,11 +19,11 @@ jobs:
       - name: Verify zoom calibration (simulated camera must pass before the app is built)
         run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Tests/ZoomCalibTests.swift -o /tmp/zoomcalib && /tmp/zoomcalib
       - name: Verify click zoom and lens position (tela sem atraso)
-        run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Sources/ZoomLead.swift Tests/ZoomLeadTests.swift -o /tmp/zoomlead && /tmp/zoomlead
+        run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Sources/ZoomLead.swift Sources/FileLead.swift Tests/ZoomLeadTests.swift -o /tmp/zoomlead && /tmp/zoomlead
       - name: Verify motion blur math (tela, arquivo e render da VPS)
         run: swiftc -O Sources/MotionBlur.swift Tests/MotionBlurTests.swift -o /tmp/motionblur && /tmp/motionblur
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -28,7 +32,7 @@ jobs:
       - name: Generate project
         run: brew install xcodegen && xcodegen generate
       - name: Verify Metal shader (compiled at runtime on the iPhone)
-        run: python3 tools/extract_shader.py /tmp/bake.metal && xcrun -sdk iphoneos metal -c /tmp/bake.metal -o /tmp/bake.air && echo SHADER OK
+        run: python3 tools/extract_shader.py /tmp/bake.metal && xcrun -sdk iphoneos metal -c /tmp/bake.metal -o /tmp/bake.air && python3 tools/extract_shader.py /tmp/warp.metal Sources/FrameWarp.swift && xcrun -sdk iphoneos metal -c /tmp/warp.metal -o /tmp/warp.air && echo SHADER OK
       - name: Build native camera
         run: xcodebuild -project CowboyRec.xcodeproj -scheme CowboyRec -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - name: Verify photo library permissions in compiled app
