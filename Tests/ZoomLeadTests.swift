@@ -1,4 +1,6 @@
 import Foundation
+import CoreVideo
+enum LutBaker { static let tenBit: Set<OSType> = [] }   // só pra compilar ZoomKernel.swift sozinho
 
 // Teste do build (0.15.0): clique de zoom na tela sem atraso com câmera simulada — paralaxe de perto como a medida em 29/12 (25% da
 // altura no 5×), principal entrando 0,30 s depois de o zoom cruzar 1×. A cena não pode dar degrau na troca e tem que parar no lugar

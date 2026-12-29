@@ -18,6 +18,11 @@ jobs:
         run: swiftc Sources/CapturePolicy.swift Sources/ColorMath.swift Tests/CapturePolicyTests.swift -o /tmp/cowboy-capture-policy && /tmp/cowboy-capture-policy
       - name: Verify zoom calibration (simulated camera must pass before the app is built)
         run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Tests/ZoomCalibTests.swift -o /tmp/zoomcalib && /tmp/zoomcalib
+  tests-click:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - name: Verify click zoom and lens position (tela sem atraso)
         run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Sources/ZoomLead.swift Sources/FileLead.swift Tests/ZoomLeadTests.swift -o /tmp/zoomlead && /tmp/zoomlead
       - name: Verify motion blur math (tela, arquivo e render da VPS)
