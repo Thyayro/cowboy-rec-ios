@@ -20,7 +20,10 @@ final class ZoomDriver: @unchecked Sendable {
   private var gestureDir: Double = 0
   private var gestureRef: CGFloat = 0
   // deslizamento do toque (por quadro)
-  private var glidePlan: (from: CGFloat, to: CGFloat, dur: Double, t0: Double?, curve: GlideCurve)?
+  private var glidePlan: (from: CGFloat, to: CGFloat, dur: Double, t0: Double?, curve: ClickZoom)?
+  // tela sem atraso (0.15.0): a tela segue a própria curva do clique (ver ZoomLead)
+  weak var lead: ZoomLead?
+  var leadOn: (() -> Bool)?
   // REGISTRO DE CADA VALOR POSTO (hora exata, valor) — o zoom que um quadro carrega é o último valor posto até a hora de
   // captura dele menos a "trava" do aparelho (calibrada; ver ZoomCalibration)
   private var setLog: [(Double, Double)] = []
@@ -73,6 +76,14 @@ final class ZoomDriver: @unchecked Sendable {
     lock.lock(); defer { lock.unlock() }
     return ZoomLag.model(setLog, p, fit)
   }
+  // último zoom posto até t (conteúdo do quadro na tela sem atraso); o que foi posto por fora do registro vale pelo aparelho
+  func zoomSet(until t: Double) -> Double? {
+    lock.lock(); defer { lock.unlock() }
+    guard let d = device, let l = setLog.last else { return nil }
+    let real = Double(d.videoZoomFactor)
+    if t - l.0 > 0.1 && abs(log(real / l.1)) > 0.003 { return real }
+    return setLog.last(where: { $0.0 <= t })?.1 ?? setLog.first?.1
+  }
   var lastSet: (Double, Double)? { lock.lock(); defer { lock.unlock() }; return setLog.last }
   func setLogSnapshot() -> [(Double, Double)] { lock.lock(); defer { lock.unlock() }; return setLog }
 
@@ -80,6 +91,7 @@ final class ZoomDriver: @unchecked Sendable {
   func follow(_ factor: CGFloat) {
     lock.lock(); glideGen += 1
     guard let d = device else { lock.unlock(); return }
+    if glidePlan != nil { lead?.cancel() }
     glidePlan = nil
     var z = clamp(d, factor)
     if let cur = target, gestureRef > 0 {
@@ -114,25 +126,28 @@ final class ZoomDriver: @unchecked Sendable {
     let dur = max(minDur, seconds * (0.7 + 0.3 * min(1, stops / 3.3)))
     // cruza troca de lente: cauda que desacelera até a lente de destino entrar (GlideCurve, 0.11.12)
     let sw = d.isVirtualDevice ? d.virtualDeviceSwitchOverVideoZoomFactors.map { $0.doubleValue } : []
-    let curve = GlideCurve(from: Double(from), to: Double(to), dur: dur, switches: sw)
+    let old = GlideCurve(from: Double(from), to: Double(to), dur: dur, switches: sw)
+    // 0.15.0: mais curto e com speed ramp (arranca rápido, freia longo); na tela sem atraso, tela e aparelho têm curvas próprias
+    let led = lead != nil && (leadOn?() ?? false)
+    let curve = ClickZoom(from: Double(from), to: Double(to), dur: old.total, wideSwitch: d.isVirtualDevice ? (sw.first ?? 0) : 0, lead: led)
+    if led { lead?.begin(curve) }
     // IN e OUT usam a MESMA curva por quadro e a MESMA duração do modo.
     // A rampa nativa do OUT impunha ~0,6 s mesmo com alvo rápido (~0,15 s).
     // Nenhum recorte da prévia simula o avanço: cada passo vai à câmera real.
     configure(d) { if d.isRampingVideoZoom { d.cancelVideoZoomRamp() } }
-    lock.lock(); glidePlan = (from, to, curve.total, nil, curve); let direct = CACurrentMediaTime() - lastTickWall > 0.25; lock.unlock()
+    lock.lock(); glidePlan = (from, to, curve.deviceT, nil, curve); let direct = CACurrentMediaTime() - lastTickWall > 0.25; lock.unlock()
     // OUT não salta ao alvo se a saída estiver temporariamente sem quadros.
     // O plano começa no primeiro quadro disponível; o IN conserva seu caminho.
     if direct && to >= from { put(d, to) }
-    if let s = curve.crossAt {
-      Diag.step("zoom-glide-lente", ["de": Double(from), "para": Double(to), "troca": s, "rapido_ms": Int(dur * 1000),
-        "cauda_ms": Int(curve.tb * 1000), "cauda_de": exp(curve.xa), "cruza_ms": Int((curve.crossT ?? 0) * 1000)])
-    }
+    Diag.step("zoom-clique", ["de": Double(from), "para": Double(to), "tela_ms": Int(curve.screenT * 1000), "aparelho_ms": Int(curve.deviceT * 1000),
+      "cruza_ms": Int(curve.tc * 1000), "tela_propria": led ? "sim" : "nao"])
     return curve.total
   }
   // degrau direto (calibração)
   func jump(to factor: CGFloat) {
     lock.lock(); glideGen += 1; target = nil; glidePlan = nil; gestureDir = 0; gestureRef = 0; let d = device; lock.unlock()
     guard let d else { return }
+    lead?.cancel()
     put(d, clamp(d, factor))
   }
   // um passo por quadro capturado (fila da saída de vídeo)
@@ -154,12 +169,16 @@ final class ZoomDriver: @unchecked Sendable {
     } else { dNew = digitalTarget }
     if dNew != digitalNow { digitalNow = dNew; digitalLog.append((t, dNew)); if digitalLog.count > 1200 { digitalLog.removeFirst(digitalLog.count - 1200) } }
     if var g = glidePlan {
-      if g.t0 == nil { g.t0 = t; glidePlan = g }
+      if g.t0 == nil {
+        g.t0 = t; glidePlan = g
+        // o passo posto agora aparece no PRÓXIMO quadro: a curva da tela conta dali
+        lead?.started(at: t + dt - 1.0 / 60 + ZoomLead.contentLag)
+      }
       // o 1º quadro do deslizamento já anda um passo (igual à rampa nativa); rampa de edição: acelera do parado e
       // desacelera até parar — cruzando lente, com a cauda da GlideCurve
       let tt = t - g.t0! + 1.0 / 60
       let done = tt >= g.dur
-      let z = CGFloat(g.curve.z(at: tt))
+      let z = CGFloat(g.curve.device(tt))
       if done { glidePlan = nil }
       let kk = done ? 1.0 : 0.0
       lock.unlock()

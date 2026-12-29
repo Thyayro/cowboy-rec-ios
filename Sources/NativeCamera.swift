@@ -734,6 +734,9 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       }
       renderer.blurHot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
       lastPrimary = nil
+      zoomDriver.lead = renderer.lead
+      zoomDriver.leadOn = { [weak self] in self?.renderer.leading ?? false }
+      renderer.contentZoom = { [weak self] t in self?.zoomDriver.zoomSet(until: t) }
       renderer.digitalNow = { [weak self] in self?.zoomDriver.digital ?? 1 }
       renderer.digitalAt = { [weak self] p in self?.zoomDriver.digital(at: p) ?? 1 }
       let bounds = (cam.isVirtualDevice ? cam.virtualDeviceSwitchOverVideoZoomFactors.map { $0.doubleValue } : []) + cam.activeFormat.secondaryNativeResolutionZoomFactors.map { Double($0) }
