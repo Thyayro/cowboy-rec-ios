@@ -12,6 +12,26 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Laboratório do gravador (trilhas do init)
-        run: sw_vers && swiftc -O -parse-as-library Tests/WriterLab.swift -o /tmp/lab && /tmp/lab
+      - name: Cabeçalhos do SDK (documentação oficial de cada recurso)
+        run: |
+          ls /Applications | grep -i xcode; xcodebuild -version
+          S=$(xcrun --sdk iphoneos --show-sdk-path); echo "$S"
+          F=$S/System/Library/Frameworks
+          show() { echo "=================== $1 :: $2"; grep -n -B${4:-26} -A${3:-6} "$2" "$F/$1" | head -${5:-120}; }
+          show AVFoundation.framework/Headers/AVCaptureInput.h "multichannelAudioMode;" 4 34
+          show AVFoundation.framework/Headers/AVCaptureInput.h "AVCaptureMultichannelAudioModeStereo" 6 14
+          show AVFoundation.framework/Headers/AVCaptureInput.h "windNoiseRemovalSupported;" 30 14
+          show AVFoundation.framework/Headers/AVCaptureInput.h "isMultichannelAudioModeSupported" 3 12
+          show AVFoundation.framework/Headers/AVCaptureSession.h "synchronizationClock" 3 14
+          show AVFoundation.framework/Headers/AVCaptureSession.h "hardwareCost;" 3 26
+          show AVFoundation.framework/Headers/AVCaptureSession.h "AVCaptureSessionInterruptionReasonVideoDeviceNotAvailableDueToSystemPressure" 8 30
+          show AVFoundation.framework/Headers/AVCaptureSession.h "automaticallyConfiguresApplicationAudioSession;" 3 14
+          show AVFoundation.framework/Headers/AVCaptureSession.h "configuresApplicationAudioSessionToMixWithOthers" 3 16
+          show AVFoundation.framework/Headers/AVAssetWriterInput.h "expectsMediaDataInRealTime;" 3 18
+          show AVFoundation.framework/Headers/AVAssetWriterInput.h "preferredMediaChunkDuration;" 3 16
+          show AVFoundation.framework/Headers/AVCaptureVideoDataOutput.h "alwaysDiscardsLateVideoFrames;" 3 14
+          show AVFoundation.framework/Headers/AVCaptureAudioDataOutput.h "setSampleBufferDelegate" 3 26
+          grep -rn "prefersNoInterruptionsFromSystemAlerts\|setPrefersNoInterruptionsFromSystemAlerts" "$F" -r --include=*.h | head -5
+          H=$(grep -rln "setPrefersNoInterruptionsFromSystemAlerts" "$F" --include=*.h | head -1); [ -n "$H" ] && grep -n -B16 -A4 "setPrefersNoInterruptionsFromSystemAlerts" "$H" | head -60
+          grep -n -B22 -A3 "activeSystemPressureState\|systemPressureState;" "$F/AVFoundation.framework/Headers/AVCaptureDevice.h" | head -50
+          grep -n -B14 -A3 "lensAperture;\|exposureTargetOffset;" "$F/AVFoundation.framework/Headers/AVCaptureDevice.h" | head -50
