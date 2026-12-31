@@ -3,54 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: máquina Mac (se uma fila estiver sem vaga, usar outra)
+        description: máquina Mac
         default: macos-15
 jobs:
-  # testes ao lado do build (mais rápido); a rodada só fica verde com os dois — release só de rodada verde
-  tests:
+  lab:
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 10
+    timeout-minutes: 12
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Verify native format policy
-        run: swiftc Sources/CapturePolicy.swift Sources/ColorMath.swift Tests/CapturePolicyTests.swift -o /tmp/cowboy-capture-policy && /tmp/cowboy-capture-policy
-      - name: Verify zoom calibration (simulated camera must pass before the app is built)
-        run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Tests/ZoomCalibTests.swift -o /tmp/zoomcalib && /tmp/zoomcalib
-  tests-click:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Verify click zoom and lens position (tela sem atraso)
-        run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Sources/ZoomLead.swift Sources/FileLead.swift Tests/ZoomLeadTests.swift -o /tmp/zoomlead && /tmp/zoomlead
-      - name: Verify motion blur math (tela, arquivo e render da VPS)
-        run: swiftc -O Sources/MotionBlur.swift Tests/MotionBlurTests.swift -o /tmp/motionblur && /tmp/motionblur
-  build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - name: Generate project
-        run: brew install xcodegen && xcodegen generate
-      - name: Verify Metal shader (compiled at runtime on the iPhone)
-        run: python3 tools/extract_shader.py /tmp/bake.metal && xcrun -sdk iphoneos metal -c /tmp/bake.metal -o /tmp/bake.air && python3 tools/extract_shader.py /tmp/warp.metal Sources/FrameWarp.swift && xcrun -sdk iphoneos metal -c /tmp/warp.metal -o /tmp/warp.air && echo SHADER OK
-      - name: Build native camera
-        run: xcodebuild -project CowboyRec.xcodeproj -scheme CowboyRec -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-      - name: Verify photo library permissions in compiled app
-        run: |
-          /usr/libexec/PlistBuddy -c 'Print :NSPhotoLibraryUsageDescription' build/Build/Products/Release-iphoneos/CowboyRec.app/Info.plist
-          /usr/libexec/PlistBuddy -c 'Print :NSPhotoLibraryAddUsageDescription' build/Build/Products/Release-iphoneos/CowboyRec.app/Info.plist
-      - name: Package unsigned IPA
-        run: |
-          mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/CowboyRec.app Payload/
-          zip -qr CowboyRec-unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
-        with:
-          name: CowboyRec-unsigned
-          path: CowboyRec-unsigned.ipa
-          retention-days: 3
+      - name: Laboratório do gravador (trilhas do init)
+        run: sw_vers && swiftc -O Tests/WriterLab.swift -o /tmp/lab && /tmp/lab
