@@ -93,7 +93,8 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   }
   private enum Fail: Error { case login, full(String), gone(String), http(Int, String), again(Double, String), stuck(String) }
 
-  static let smallPart = 1 << 20
+  static var smallPart = 1 << 20
+  static var pace = 1.0                       // o teste no Mac acelera as esperas
   static let sideKinds = ["thumb", "gcsv", "space", "cube", "fx", "cam"]
   static let emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   var cookieProvider: (() async -> String?)?
@@ -502,7 +503,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     let t = job.take
     func letGo() { if case .piece(_, let s) = job { t.flying.remove(s) } else { t.busy = false } }   // trava presa
     guard let cookie = await cookieProvider?(), !cookie.isEmpty else {
-      sync { letGo(); needLogin = true; loginHold = Date().addingTimeInterval(15) }; touch(); return
+      sync { letGo(); needLogin = true; loginHold = after(15) }; touch(); return
     }
     do {
       switch job {
@@ -514,6 +515,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       sync { letGo(); needLogin = false; netFails = 0 }
     } catch { sync { letGo() }; failed(t, error) }
   }
+  private func after(_ s: Double) -> Date { Date().addingTimeInterval(s * Self.pace) }
   private func failed(_ t: Take, _ error: Error) {
     let now = Date()
     if let e = error as? URLError, e.code == .cancelled || sync({ bgMode }) { return }   // gravação começou, pausou ou saiu do app: volta pra fila sem castigo
@@ -521,24 +523,24 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       // rede: espera curta que cresce, valendo pra todas; a volta da rede zera (watchNetwork)
       let n = sync { () -> Int in
         calm = 3
-        if now.timeIntervalSince(netFailAt) > 1 { netFails += 1; netFailAt = now }
-        netHold = now.addingTimeInterval(min(20, pow(2, Double(min(netFails, 5))) / 2))
+        if now.timeIntervalSince(netFailAt) > Self.pace { netFails += 1; netFailAt = now }
+        netHold = after(min(20, pow(2, Double(min(netFails, 5))) / 2))
         return netFails
       }
       if n == 1 || n % 20 == 0 { Diag.step("envio-sem-rede", ["vez": n, "erro": error.localizedDescription]) }
       touch(); return
     }
     switch f {
-    case .login: sync { needLogin = true; loginHold = now.addingTimeInterval(20) }
+    case .login: sync { needLogin = true; loginHold = after(20) }
     case .full(let why):
-      let n = sync { () -> Int in t.fails += 1; t.holdUntil = now.addingTimeInterval(t.fails > 10 ? 300 : 60); t.note = "a nuvem está sem espaço"; return t.fails }
+      let n = sync { () -> Int in t.fails += 1; t.holdUntil = after(t.fails > 10 ? 300 : 60); t.note = "a nuvem está sem espaço"; return t.fails }
       if n == 1 || n % 10 == 0 { Diag.step("stream-nuvem-cheia", ["cid": t.m.cid, "err": why, "vez": n]) }
     case .gone(let why): renewOrKeep(t, why)
     case .stuck(let why): dead(t, why)
-    case .again(let s, let why): sync { t.fails += 1; t.holdUntil = now.addingTimeInterval(s); t.note = why }
+    case .again(let s, let why): sync { t.fails += 1; t.holdUntil = after(s); t.note = why }
     case .http(let code, let why):
       let (n, left) = sync { () -> (Int, Int) in
-        t.fails += 1; t.holdUntil = now.addingTimeInterval(min(120, pow(2, Double(min(t.fails, 7))))); t.note = "o servidor respondeu \(code)"
+        t.fails += 1; t.holdUntil = after(min(120, pow(2, Double(min(t.fails, 7))))); t.note = "o servidor respondeu \(code)"
         return (t.fails, t.m.produced - (t.next ?? 0))
       }
       if n == 1 || n % 10 == 0 { Diag.step("stream-erro-http", ["cid": t.m.cid, "take": t.m.take ?? "", "http": code, "erro": why, "pedaco": t.next ?? -1, "falhas": n, "na_fila": left]) }
@@ -714,7 +716,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   private func renewOrKeep(_ t: Take, _ why: String) {
     let can = sync { () -> Bool in
       guard t.whole, (t.m.renew ?? 0) < 4 else { return false }
-      renewed(t); t.m.renew = (t.m.renew ?? 0) + 1; t.holdUntil = Date().addingTimeInterval(2); t.note = "recomeçando o envio"; return true
+      renewed(t); t.m.renew = (t.m.renew ?? 0) + 1; t.holdUntil = after(2); t.note = "recomeçando o envio"; return true
     }
     if can { save(t); Diag.step("stream-recomeca", ["cid": t.m.cid, "por": why, "vez": t.m.renew ?? 0, "pedacos": t.m.produced]) } else { dead(t, why) }
   }
@@ -886,6 +888,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   }
 
   // ------------------------------------------------------------------ tela e telemetria
+  func list() -> [Row] { sync { takes.map(row) } }
   private func phase(_ t: Take) -> (Phase, String) {   // trava presa
     if t.live { return (.recording, "") }
     if let d = t.m.dead { return (.kept, d) }

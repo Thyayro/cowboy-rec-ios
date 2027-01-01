@@ -1756,7 +1756,13 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
       CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
       let audioOver = writer.firstAudioPTS.flatMap { a in writer.lastVideoPTS.map { v in Int((a + Double(writer.aSamples) / 48000 - v - frame) * 1000) } }
-      Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "a_buracos": writer.aGapFills, "a_buracos_s": String(format: "%.2f", writer.aGapSec), "a_mudo": writer.aMuteFills, "a_convertido": writer.aReformat, "a_repetido": writer.aOverlap, "pre_rolo": writer.aPreRoll, "som_sobra_ms": audioOver ?? 0, "cauda_ms": Int(tail * 1000), "esperas": writer.waits, "status": writer.statusCode])
+      // em partes: um dicionário só, deste tamanho, o compilador não resolve
+      var d: [String: Any] = ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax]
+      d["pedacos"] = writer.segs; d["mb"] = writer.segBytes / 1_000_000; d["v"] = writer.vOK; d["a"] = writer.aOK; d["a_fora"] = writer.aSkip
+      d["a_buracos"] = writer.aGapFills; d["a_buracos_s"] = String(format: "%.2f", writer.aGapSec); d["a_mudo"] = writer.aMuteFills
+      d["a_convertido"] = writer.aReformat; d["a_repetido"] = writer.aOverlap; d["pre_rolo"] = writer.aPreRoll; d["som_sobra_ms"] = audioOver ?? 0
+      d["cauda_ms"] = Int(tail * 1000); d["esperas"] = writer.waits; d["status"] = writer.statusCode
+      Diag.step("stop-stream", d)
       self.publish {
         if self.takeNo == no { self.finishing = false; self.refreshMaster() }
         if !ok && writer.segs > 0 { self.notice = "A gravação terminou com erro. O que foi filmado até ali está salvo." }
