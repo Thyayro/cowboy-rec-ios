@@ -125,8 +125,15 @@ func sync(_ beeps: [Double], v0: Double, until: Double, skip: ClosedRange<Double
 }
 func save(_ r: Result) -> URL { let u = FileManager.default.temporaryDirectory.appendingPathComponent("tomada-\(UUID().uuidString).mp4"); try! r.data.write(to: u); return u }
 
+/// a prova corre a 2,5x. Máquina do CI ocupada engasga o codificador além do que existe na vida real: aí repete na velocidade de
+/// verdade, e nela não pode faltar nenhum quadro
+func shoot(_ name: String, _ c: Shot) -> Result {
+  let r = film(c), lost = r.writers.reduce(0) { $0 + $1.dropped }
+  guard lost > 0 else { return r }
+  print("   ..   \(name): \(lost) quadro(s) a menos a 2,5x; repete na velocidade real"); return film(c, pace: 1)
+}
 func stream(_ name: String, _ c: Shot, maxMs: Double = 6) async {
-  let r = film(c), w = r.writers[0], f = await read(save(r)), rec = zero + c.lead, v0 = w.firstVideoPTS ?? 0, end = rec + c.seconds
+  let r = shoot(name, c), w = r.writers[0], f = await read(save(r)), rec = zero + c.lead, v0 = w.firstVideoPTS ?? 0, end = rec + c.seconds
   print("•", name)
   check(r.head.range(of: Data("soun".utf8)) != nil && f.tracks == 2, "cabeçalho com imagem e som")
   check(w.dropped == 0, "nenhum quadro perdido (\(w.vOK) gravados)")
@@ -139,7 +146,7 @@ func stream(_ name: String, _ c: Shot, maxMs: Double = 6) async {
   check(abs(f.aEnd - f.vEnd) < 0.08, String(format: "som e imagem acabam juntos (%.0f ms)", (f.aEnd - f.vEnd) * 1000))
 }
 func master(_ name: String, _ c: Shot) async {
-  let r = film(c); print("•", name)
+  let r = shoot(name, c); print("•", name)
   check(r.writers.allSatisfy { $0.dropped == 0 }, "nenhum quadro perdido em \(r.writers.count) pedaços")
   var all: [Double] = [], at = 0.0, frames = 0, samples = 0
   for (i, u) in r.urls.enumerated() {

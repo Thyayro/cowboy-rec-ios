@@ -152,7 +152,7 @@ struct RecorderView: View {
           format: camera.formatShort, stabilization: NativeCamera.label(camera.activeMode), angle: iconAngle) { statusOpen = false }
           .frame(maxHeight: .infinity, alignment: .top).padding(.top, Self.topHeight + 8)
       }
-      HardwareShutter(enabled: shutterKeys, recording: camera.recording, start: { shutter() }, stop: { shutter() }, hint: { flash("Segure pra parar") })
+      HardwareShutter(enabled: shutterKeys, recording: camera.recording, start: { shutter() }, stop: { shutter() }, hint: { dark = false; flash("Segure pra parar") })
         .frame(width: 1, height: 1).accessibilityHidden(true)
       if dark {
         DarkScreen(live: camera.live, recording: camera.recording, master: camera.master, angle: iconAngle) { why in
@@ -682,7 +682,7 @@ struct RecorderView: View {
   }
   private func takesClosed() {
     camera.renderer.paused = false
-    if toGallery { toGallery = false; open(.library) } else { camera.start() }
+    if toGallery { toGallery = false; open(.library) } else { TakeSound.settled { if !takesOpen && portal == nil { camera.start() } } }
   }
   /// os botões do aparelho (volume, Controle da Câmera, gimbal) só gravam com a câmera na frente; com outra tela por cima o volume volta a ser volume
   private var shutterKeys: Bool {

@@ -204,6 +204,12 @@ enum TakeSound {
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { once.run(()) }   // o iOS às vezes demora: a tela não espera
   }
+  /// a câmera só liga depois de o som voltar pra ela: um "desativar" atrasado do tocador calaria a gravação
+  static func settled(_ done: @escaping () -> Void) {
+    let once = TakeOnce<Void> { _ in done() }
+    queue.async { DispatchQueue.main.async { once.run(()) } }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { once.run(()) }
+  }
 }
 
 // ------------------------------------------------------------------ desenho
@@ -383,7 +389,9 @@ private final class LinkTarget: NSObject {
     guard s == .readyToPlay, stage == .loading else { return }
     if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { clock.length = d }
     stage = .ready
-    if t > 0.05 { seek(t, exact: true) } else { ask() }
+    if t > 0.05 { seek(t, exact: true) }
+    else if autoplay { ask() }
+    else { seek(0.5, exact: true); seek(0, exact: true) }   // parado no começo o tocador não entrega o 1º quadro: só depois de ir e voltar
     if autoplay { autoplay = false; play() }
   }
   private func broke() {

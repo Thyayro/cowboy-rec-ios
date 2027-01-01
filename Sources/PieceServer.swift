@@ -19,16 +19,17 @@ final class PieceServer: @unchecked Sendable {
 
   /// `pieces[0]` = cabeçalho (init); os outros, em ordem
   init(_ pieces: [(url: URL, seconds: Double)]) {
-    items = pieces.map { Item(url: $0.url, seconds: $0.seconds) }
+    // pedaço sem imagem (a pontinha de som do fim) conta quase nada; sem duração em NENHUM pedaço, vale 1 s cada
+    let known = pieces.dropFirst().contains { $0.seconds > 0.001 && $0.seconds.isFinite }
+    items = pieces.map { Item(url: $0.url, seconds: $0.seconds > 0.001 && $0.seconds.isFinite ? $0.seconds : known ? 0.05 : 1) }
     list = Data(PieceServer.playlist(items).utf8)
   }
-  var seconds: Double { items.dropFirst().reduce(0) { $0 + Self.length($1) } }
-  private static func length(_ i: Item) -> Double { i.seconds > 0.001 && i.seconds.isFinite ? i.seconds : 1 }
+  var seconds: Double { items.dropFirst().reduce(0) { $0 + $1.seconds } }
   private static func number(_ i: Item) -> Int? { Int(i.url.deletingPathExtension().lastPathComponent) }
 
   static func playlist(_ items: [Item]) -> String {
     let body = items.dropFirst()
-    let longest: Double = body.map { length($0) }.max() ?? 1
+    let longest: Double = body.map { $0.seconds }.max() ?? 1
     var out: [String] = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:\(max(1, Int(longest.rounded(.up))))", "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-MAP:URI=\"p0.mp4\""]
     var last: Int?
     for (k, i) in items.enumerated() where k > 0 {
@@ -36,7 +37,7 @@ final class PieceServer: @unchecked Sendable {
       // pedaço que já se sabia perdido: avisa o salto no relógio, senão o tocador para ali
       if let n, let last, n != last + 1 { out.append("#EXT-X-DISCONTINUITY") }
       last = n
-      out.append(String(format: "#EXTINF:%.5f,", locale: Locale(identifier: "en_US_POSIX"), length(i)))
+      out.append(String(format: "#EXTINF:%.5f,", locale: Locale(identifier: "en_US_POSIX"), i.seconds))
       out.append("p\(k).m4s")
     }
     out.append("#EXT-X-ENDLIST")

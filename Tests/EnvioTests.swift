@@ -273,9 +273,9 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
       check(await done(c2, cid), "enviada"); await same(cid, d, "o que restou, no lugar certo"); check(kept(root, cid) == 7, "a cópia do iPhone ficou")
     }),
     ("25 relógio do iPhone mexido não trava a fila", { root in
-      CloudStream.pace = 1; await ctl("_ctl", ["cheio": 1]); let c = phone(root), (cid, d) = record(c, 4)
+      CloudStream.pace = 1; await ctl("_ctl", ["cheio": 99]); let c = phone(root), (cid, d) = record(c, 4)
       check(await until(5) { c.list().first { $0.id == cid }?.why.contains("espaço") == true }, "esperando 1 minuto por espaço na nuvem")
-      NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil); check(await done(c, cid, 8), "a mudança de hora solta a espera"); CloudStream.pace = 0.01; await same(cid, d, "relógio")
+      await ctl("_ctl", ["cheio": 0]); NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil); check(await done(c, cid, 8), "a mudança de hora solta a espera"); CloudStream.pace = 0.01; await same(cid, d, "relógio")
     }),
     ("26 apagada na nuvem com o app fora da tela", { root in
       await ctl("_ctl", ["fora": true]); let c = phone(root); c.resume(owner: "eu"); let (cid, d) = record(c, 8)

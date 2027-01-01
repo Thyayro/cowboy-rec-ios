@@ -107,7 +107,7 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
       check(bad.code == 404 && spy.code == 404, "pedaço que não existe e código errado: 404"); s.stop(); try? await Task.sleep(nanoseconds: 300_000_000); check(await get(u).code == 0, "fechou a porta ao sair")
     } else { check(false, "abriu a porta local") }
 
-    await play(p, "inteira", total: total, at: [(0, 0), (1.5, 45), (7.9, 237), (3.2, 96), (3.0 + 1 / fps, 91), (3.0, 90), (11, 330), (0.5, 15)])
+    await play(p, "inteira", total: total, at: [(0.5, 15), (0, 0), (1.5, 45), (7.9, 237), (3.2, 96), (3.0 + 1 / fps, 91), (3.0, 90), (11, 330), (0, 0)])
     var gap = p; gap.remove(at: 7)   // o pedaço 7 (6 a 7 s) sumiu do iPhone
     await play(gap, "com um pedaço faltando no meio", total: total - p[7].seconds, at: [(5.5, 165), (6.5, 225), (2, 60)])
     try? FileManager.default.removeItem(at: dir)
