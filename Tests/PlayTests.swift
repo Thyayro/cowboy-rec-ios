@@ -45,13 +45,16 @@ func sound(_ pts: Double, _ n: Int) -> CMSampleBuffer {
 }
 final class Parts: @unchecked Sendable { private let lock = NSLock(); private var l: [(Data, Double)] = []; func add(_ d: Data, _ s: Double) { lock.lock(); l.append((d, s)); lock.unlock() }; var list: [(Data, Double)] { lock.lock(); defer { lock.unlock() }; return l } }
 /// tomada com som, pelo gravador de verdade, escrita em pedaços como no iPhone
-func film(_ seconds: Int, _ dir: URL) -> [(url: URL, seconds: Double)] {
+func film(_ seconds: Int, _ dir: URL, wait us: UInt32 = 7000) -> [(url: URL, seconds: Double)] {
   let video: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: W, AVVideoHeightKey: H, AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 1_500_000, AVVideoMaxKeyFrameIntervalDurationKey: 1.0, AVVideoExpectedSourceFrameRateKey: 30]]
   let audio: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 128000]
   let w = try! SegmentWriter.make(video: video, audio: audio, transform: .identity, file: nil), box = Parts()
   w.onSegment = { [unowned w] d in box.add(d, w.segSeconds) }
-  for n in 0..<(seconds * Int(fps)) { autoreleasepool { w.appendVideo(frame(n)); w.appendAudio(sound(zero + Double(n) / fps, 1600)) }; usleep(7000) }
+  for n in 0..<(seconds * Int(fps)) { autoreleasepool { w.appendVideo(frame(n)); w.appendAudio(sound(zero + Double(n) / fps, 1600)) }; usleep(us) }
   let g = DispatchGroup(); g.enter(); w.finish { _ in g.leave() }; _ = g.wait(timeout: .now() + 20)
+  // corre a quase 5x: codificador frio do CI perde quadro, e aí a busca não teria o quadro certo pra achar. Filma de novo na velocidade real
+  if w.dropped > 0, us < 30_000 { print("   ..   \(w.dropped) quadro(s) a menos correndo; filma de novo na velocidade real"); return film(seconds, dir, wait: 33_000) }
+  check(w.dropped == 0, "a tomada da prova tem todos os \(w.vOK) quadros")
   return box.list.enumerated().map { i, p in
     let u = dir.appendingPathComponent(String(format: "%06d.m4s", i)); try! p.0.write(to: u); return (u, p.1)
   }
@@ -65,7 +68,7 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
 /// o mínimo do TakeDeck: abre, busca e confere o quadro
 @MainActor final class Desk {
   let server: PieceServer, item: AVPlayerItem, out: AVPlayerItemVideoOutput, player: AVPlayer, total: Double
-  var again = 0, slow = 0.0   // buscas refeitas; do pedido até o quadro certo
+  var slow = 0.0   // do pedido até o quadro na tela
   init(_ s: PieceServer, _ url: URL, total t: Double) {
     server = s; total = t; item = AVPlayerItem(url: url)
     out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
@@ -73,16 +76,11 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
   }
   func ready() async -> Bool { let i = item; _ = await until(20) { i.status != .unknown }; return i.status == .readyToPlay }
   private func go(_ t: Double) async -> Bool { await player.seek(to: CMTime(seconds: t, preferredTimescale: 90_000), toleranceBefore: .zero, toleranceAfter: .zero) }
-  /// quadro longe do pedido (ou nenhum em 0,6 s) = vai longe e volta, no máximo 2 vezes. Pedir o mesmo ponto de novo não muda nada
+  /// uma busca exata, como no TakeDeck: o primeiro quadro que chega tem de ser o pedido
   func shown(_ t: Double) async -> Int? {
     let asked = Date(), o = out, p = player; var got: Int?
-    for turn in 0..<3 {
-      if turn > 0 { again += 1; guard await go(t + 1.5 < total ? t + 1.5 : max(0, t - 1.5)) else { return nil } }
-      guard await go(t) else { return nil }
-      var at = CMTime.invalid
-      _ = await until(0.6) { if let b = o.copyPixelBuffer(forItemTime: p.currentTime(), itemTimeForDisplay: &at) { got = number(b); return true }; return false }
-      if at.isNumeric, abs(at.seconds - t) <= 1.5 / fps { break }
-    }
+    guard await go(t) else { return nil }
+    _ = await until(1) { if let b = o.copyPixelBuffer(forItemTime: p.currentTime(), itemTimeForDisplay: nil) { got = number(b); return true }; return false }
     slow = max(slow, Date().timeIntervalSince(asked))
     return got
   }
@@ -90,7 +88,7 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
 }
 /// 1ª busca com o tocador recém-aberto, em 5 pontos, e passos curtos pra frente
 @MainActor func cold(_ pieces: [(url: URL, seconds: Double)], total: Double) async {
-  print("• recém-aberta"); var wrong: [String] = [], again = 0, slow = 0.0
+  print("• recém-aberta"); var wrong: [String] = [], slow = 0.0
   for first in [6, 15, 24, 45, 90] {
     let s = PieceServer(pieces)
     guard let url = await s.start() else { check(false, "abriu a porta local"); return }
@@ -99,9 +97,9 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
       let n = await d.shown((Double(f) + 0.5) / fps)
       if n != f { wrong.append("pediu \(f), veio \(n.map(String.init) ?? "nenhum")") }
     }
-    again += d.again; slow = max(slow, d.slow); d.close()
+    slow = max(slow, d.slow); d.close()
   }
-  check(wrong.isEmpty, "1ª busca em 5 pontos e 6 passos curtos pra frente" + (wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d refeita(s)", slow * 1000, again) : ": " + wrong.joined(separator: "; ")))
+  check(wrong.isEmpty, "1ª busca em 5 pontos e 6 passos curtos pra frente" + (wrong.isEmpty ? String(format: ", no máximo %.0f ms", slow * 1000) : ": " + wrong.joined(separator: "; ")))
 }
 @MainActor func play(_ pieces: [(url: URL, seconds: Double)], _ name: String, total: Double, at: [(t: Double, n: Int)]) async {
   print("•", name); let server = PieceServer(pieces)
@@ -111,7 +109,7 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
   check(abs(item.duration.seconds - total) < 0.1, String(format: "duração %.2f s (esperado %.2f)", item.duration.seconds, total))
   var wrong: [String] = []
   for p in at { let n = await d.shown(p.t + 0.5 / fps); if n != p.n { wrong.append(String(format: "%.2f s: quadro %@, esperado %d", p.t, n.map(String.init) ?? "nenhum", p.n)) } }
-  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d refeita(s)", d.slow * 1000, d.again) : ": " + wrong.joined(separator: "; "))")
+  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms", d.slow * 1000) : ": " + wrong.joined(separator: "; "))")
   await player.seek(to: CMTime(seconds: 4, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
   player.play(); let p0 = Date(); var last = 4.0, stuck = 0.0, mark = Date()
   while Date().timeIntervalSince(p0) < 4 { try? await Task.sleep(nanoseconds: 50_000_000); let now = player.currentTime().seconds; if now > last + 0.001 { last = now; mark = Date() } else { stuck = max(stuck, Date().timeIntervalSince(mark)) } }
