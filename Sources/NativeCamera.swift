@@ -2029,3 +2029,15 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
   }
 }
+
+#if targetEnvironment(simulator)
+/// estado de mentira pras fotos do CI (ver Demo.swift)
+extension NativeCamera {
+  @MainActor func demo(recording on: Bool, seconds: Int = 0, drops: Int = 0, master m: MasterState, minutes: Int, masterMinutes: Int, mic: String = "", notice n: String = "") {
+    ready = true; status = "Câmera pronta"; formatShort = "4K · 30"; formatLabel = "3840×2160 · 30 qps"; logAvailable = true; logEnabled = true; torchAvailable = true
+    focusAvailable = true; exposureAvailable = true; whiteBalanceAvailable = true; iso = 320; shutter = 60; maxISO = 2500; minShutter = 30; activeMode = .cinematicExtended
+    live.begin(); live.tick(Double(seconds), drops); live.room(minutes, masterMinutes); master = m; micName = mic; notice = n
+    meterModel.show([-18, -21], [-9, -11], false); recording = on
+  }
+}
+#endif

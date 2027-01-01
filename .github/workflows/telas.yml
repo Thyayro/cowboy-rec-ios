@@ -1,0 +1,31 @@
+name: Telas no simulador
+# monta o app pro simulador e fotografa cada cena de tools/cenas.txt (artefato "telas"): é como se confere o layout sem Mac
+on:
+  push:
+    branches: ['claude/v*', 'ui/**']
+  workflow_dispatch:
+concurrency:
+  group: telas-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  telas:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Liga o simulador enquanto monta
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; l=[(k,x['udid']) for k in sorted(d) for x in d[k] if x['name']=='iPhone 16 Pro Max']; print(l[-1][1])")
+          echo "UDID=$UDID" >> $GITHUB_ENV; xcrun simctl boot "$UDID" || true
+      - name: Projeto
+        run: brew install -q xcodegen && xcodegen generate
+      - name: Montar pro simulador
+        run: xcodebuild -project CowboyRec.xcodeproj -scheme CowboyRec -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build 2>&1 | grep -E "error:|BUILD (SUCC|FAIL)" | sort -u | head -60; test ${PIPESTATUS[0]} -eq 0
+      - name: Fotos
+        run: bash tools/telas.sh "$UDID" build/Build/Products/Debug-iphonesimulator/CowboyRec.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: telas
+          path: telas
+          retention-days: 3

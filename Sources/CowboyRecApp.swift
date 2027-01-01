@@ -3,7 +3,15 @@ import AVFoundation
 
 @main struct CowboyRecApp: App {
   @UIApplicationDelegateAdaptor(CowboyAppDelegate.self) private var appDelegate   // 0.13.2: envio em 2º plano
-  var body: some Scene { WindowGroup { RecorderView() } }
+  var body: some Scene {
+    WindowGroup {
+      #if targetEnvironment(simulator)
+      if let view = Demo.screen() { view } else { RecorderView() }
+      #else
+      RecorderView()
+      #endif
+    }
+  }
 }
 
 // TOQUE (0.9.2): a prévia inteira pega o toque pra focar/medir luz; os vãos em volta dos botões caíam nela ("ponto de luz"
@@ -163,6 +171,9 @@ struct RecorderView: View {
     .fullScreenCover(isPresented: $photoMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { PhotoCameraView { photoMode = false } }
     .fullScreenCover(isPresented: $scanMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { Scan3DView { scanMode = false } }
     .task {
+      #if targetEnvironment(simulator)
+      if Demo.on { updateAngle(); Demo.run(camera); if Demo.scene == "ajustes" { settings = true }; return }
+      #endif
       Diag.live = { [weak camera] in camera?.liveState() ?? [:] }
       Diag.install(); Diag.step("open")
       if UIApplication.shared.applicationState != .background { Diag.onScreen(true) }
@@ -197,6 +208,9 @@ struct RecorderView: View {
       updateIconAngle()
     }
     .onChange(of: phase) { _, value in
+      #if targetEnvironment(simulator)
+      if Demo.on { return }
+      #endif
       if value != .inactive { Diag.onScreen(value == .active) }
       if value == .background { camera.close(); CloudStream.shared.enterBackground(); ProResUploader.shared.handOff(); MotionHub.shared.stop() }
       if value == .active { CloudStream.shared.leaveBackground(); ProResUploader.shared.resumeFront() }   // 0.13.2: de volta à tela, o laço normal reassume (qualquer tela)

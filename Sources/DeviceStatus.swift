@@ -83,3 +83,9 @@ final class DeviceStatus: ObservableObject, @unchecked Sendable {
     if b != battery { battery = b }; if c != charging { charging = c }; if h != heat { heat = h }; if lp != lowPower { lowPower = lp }
   }
 }
+
+#if targetEnvironment(simulator)
+extension DeviceStatus {   // fotos do CI (ver Demo.swift)
+  @MainActor func demo(freeGB g: Double, battery b: Int, charging c: Bool, heat h: Int, net n: Net) { freeGB = g; battery = b; charging = c; heat = h; net = n }
+}
+#endif

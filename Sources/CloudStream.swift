@@ -1031,3 +1031,9 @@ enum RecGate {
   /// mestre ProRes: gravando, só pro PC de casa (Wi-Fi) e com o aparelho frio; na rua espera parar
   static func allowsProRes(toPC: Bool) -> Bool { lock.lock(); defer { lock.unlock() }; return current == nil || (!strict && toPC && !hot) }
 }
+
+#if targetEnvironment(simulator)
+extension CloudStream {   // fotos do CI (ver Demo.swift)
+  @MainActor func demo(health h: Health, line l: String, pendingMB p: Double, diskMB d: Double, rows r: [Row] = [], notice n: String = "") { health = h; line = l; pendingMB = p; diskMB = d; rows = r; notice = n }
+}
+#endif
