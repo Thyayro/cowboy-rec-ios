@@ -313,7 +313,7 @@ private final class LinkTarget: NSObject {
   private var gen = 0, closed = false, asleep = false
   private var seeking = false, next: (Double, Bool)?, wantFrame = false, askedAt = 0.0, dragging = false, resume = false, ended = false
   private var cursor = 0.0, autoplay = true
-  private var aim: Double?, tries = 0   // ponto exato pedido na última busca, e quantas vezes já repetiu
+  private var aim: Double?, tries = 0, hopping = false   // ponto exato pedido na última busca, quantas vezes já refez, e se está indo longe pra voltar
 
   func open(_ s: TakeSource, autoplay auto: Bool = true, raw r: Bool = false) async {
     guard source == nil, !closed else { return }
@@ -407,7 +407,7 @@ private final class LinkTarget: NSObject {
   private func drop() {
     bag.removeAll(); player.pause(); player.replaceCurrentItem(with: nil); output = nil
     server?.stop(); server = nil
-    seeking = false; next = nil; aim = nil; wantFrame = false; playing = false; ended = false; settle()
+    seeking = false; next = nil; aim = nil; hopping = false; wantFrame = false; playing = false; ended = false; settle()
   }
 
   // ---- comandos
@@ -480,7 +480,7 @@ private final class LinkTarget: NSObject {
   }
   private func sought(_ g: Int) {
     guard g == gen else { return }
-    seeking = false
+    seeking = false; hopping = false
     if let n = next { next = nil; seek(n.0, exact: n.1); ask(); return }
     ask()
   }
@@ -489,6 +489,7 @@ private final class LinkTarget: NSObject {
   private func settle() { let off = !(playing || dragging || seeking || wantFrame) || output == nil; if link?.isPaused != off { link?.isPaused = off } }
   private func tick(_ l: CADisplayLink) {
     guard let output, let item = player.currentItem else { settle(); return }
+    if hopping { return }   // o caminho não aparece
     let now = CACurrentMediaTime(), at = player.rate > 0 ? output.itemTime(forHostTime: l.targetTimestamp) : item.currentTime()
     if output.hasNewPixelBuffer(forItemTime: at) || wantFrame && !seeking && now - askedAt > 0.3 {
       var shown = CMTime.invalid
@@ -507,12 +508,25 @@ private final class LinkTarget: NSObject {
     if wantFrame, !seeking, now - askedAt > 3 { wantFrame = false }   // não veio: para de perguntar
     settle()
   }
-  /// logo depois de abrir, a 1ª busca às vezes para num quadro do caminho (pediu 0,50 s, ficou em 0,33 s) ou não entrega nenhum: pede de novo
+  /// busca curta pra frente, parado: o tocador às vezes só anda o relógio e fica num quadro do caminho (pediu 0,50 s, mostrou 0,33 s)
   private func missed(_ shown: Double?) -> Bool {
     guard let a = aim, !playing, !dragging, tries < 2 else { return false }
     if let shown, !(shown.isFinite && abs(a - shown) > 1.5 / max(1, info.fps)) { return false }
-    tries += 1; seek(a, exact: true, again: true)
+    tries += 1; hop(a)
     return true
+  }
+  /// pedir o mesmo ponto de novo não muda nada (medido): vai longe e volta
+  private func hop(_ a: Double) {
+    let far = a + 1.5 < clock.length ? a + 1.5 : max(0, a - 1.5), g = gen
+    seeking = true; hopping = true; settle()
+    player.seek(to: CMTime(seconds: far, preferredTimescale: 90_000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+      Task { @MainActor [weak self] in self?.back(a, g) }
+    }
+  }
+  private func back(_ a: Double, _ g: Int) {
+    guard g == gen else { return }
+    seeking = false
+    if let n = next { next = nil; seek(n.0, exact: n.1) } else { seek(a, exact: true, again: true) }
   }
   private func control(_ s: AVPlayer.TimeControlStatus) {
     let w = s == .waitingToPlayAtSpecifiedRate; if w != waiting { waiting = w }

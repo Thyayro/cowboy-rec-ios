@@ -62,38 +62,63 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
   return (x.statusCode, d, x.allHeaderFields)
 }
 
-@MainActor func play(_ pieces: [(url: URL, seconds: Double)], _ name: String, total: Double, at: [(t: Double, n: Int)]) async {
-  print("•", name); let server = PieceServer(pieces)
-  guard let url = await server.start() else { check(false, "abriu a porta local"); return }
-  let item = AVPlayerItem(url: url), out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
-  item.add(out); let player = AVPlayer(playerItem: item), t0 = Date(); player.isMuted = true
-  _ = await until(20) { item.status != .unknown }
-  check(item.status == .readyToPlay, String(format: "abriu em %.2f s %@", Date().timeIntervalSince(t0), item.error.map { "(\($0))" } ?? ""))
-  check(abs(item.duration.seconds - total) < 0.1, String(format: "duração %.2f s (esperado %.2f)", item.duration.seconds, total))
-  var slow = 0.0, again = 0   // do pedido até o quadro certo; buscas repetidas
-  /// igual ao TakeDeck: quadro longe do pedido (ou nenhum em 0,6 s) = busca de novo, no máximo 2 vezes
+/// o mínimo do TakeDeck: abre, busca e confere o quadro
+@MainActor final class Desk {
+  let server: PieceServer, item: AVPlayerItem, out: AVPlayerItemVideoOutput, player: AVPlayer, total: Double
+  var again = 0, slow = 0.0   // buscas refeitas; do pedido até o quadro certo
+  init(_ s: PieceServer, _ url: URL, total t: Double) {
+    server = s; total = t; item = AVPlayerItem(url: url)
+    out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+    item.add(out); player = AVPlayer(playerItem: item); player.isMuted = true
+  }
+  func ready() async -> Bool { let i = item; _ = await until(20) { i.status != .unknown }; return i.status == .readyToPlay }
+  private func go(_ t: Double) async -> Bool { await player.seek(to: CMTime(seconds: t, preferredTimescale: 90_000), toleranceBefore: .zero, toleranceAfter: .zero) }
+  /// quadro longe do pedido (ou nenhum em 0,6 s) = vai longe e volta, no máximo 2 vezes. Pedir o mesmo ponto de novo não muda nada
   func shown(_ t: Double) async -> Int? {
-    let asked = Date(); var got: Int?
+    let asked = Date(), o = out, p = player; var got: Int?
     for turn in 0..<3 {
-      if turn > 0 { again += 1 }
-      guard await player.seek(to: CMTime(seconds: t, preferredTimescale: 90_000), toleranceBefore: .zero, toleranceAfter: .zero) else { return nil }
+      if turn > 0 { again += 1; guard await go(t + 1.5 < total ? t + 1.5 : max(0, t - 1.5)) else { return nil } }
+      guard await go(t) else { return nil }
       var at = CMTime.invalid
-      _ = await until(0.6) { if let b = out.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: &at) { got = number(b); return true }; return false }
+      _ = await until(0.6) { if let b = o.copyPixelBuffer(forItemTime: p.currentTime(), itemTimeForDisplay: &at) { got = number(b); return true }; return false }
       if at.isNumeric, abs(at.seconds - t) <= 1.5 / fps { break }
     }
     slow = max(slow, Date().timeIntervalSince(asked))
     return got
   }
+  func close() { player.replaceCurrentItem(with: nil); server.stop() }
+}
+/// 1ª busca com o tocador recém-aberto, em 5 pontos, e passos curtos pra frente
+@MainActor func cold(_ pieces: [(url: URL, seconds: Double)], total: Double) async {
+  print("• recém-aberta"); var wrong: [String] = [], again = 0, slow = 0.0
+  for first in [6, 15, 24, 45, 90] {
+    let s = PieceServer(pieces)
+    guard let url = await s.start() else { check(false, "abriu a porta local"); return }
+    let d = Desk(s, url, total: total); _ = await d.ready()
+    for f in (first == 90 ? [90, 91, 92, 95, 103, 120, 121] : [first]) {
+      let n = await d.shown((Double(f) + 0.5) / fps)
+      if n != f { wrong.append("pediu \(f), veio \(n.map(String.init) ?? "nenhum")") }
+    }
+    again += d.again; slow = max(slow, d.slow); d.close()
+  }
+  check(wrong.isEmpty, "1ª busca em 5 pontos e 6 passos curtos pra frente" + (wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d refeita(s)", slow * 1000, again) : ": " + wrong.joined(separator: "; ")))
+}
+@MainActor func play(_ pieces: [(url: URL, seconds: Double)], _ name: String, total: Double, at: [(t: Double, n: Int)]) async {
+  print("•", name); let server = PieceServer(pieces)
+  guard let url = await server.start() else { check(false, "abriu a porta local"); return }
+  let t0 = Date(), d = Desk(server, url, total: total), item = d.item, player = d.player, ok = await d.ready()
+  check(ok, String(format: "abriu em %.2f s %@", Date().timeIntervalSince(t0), item.error.map { "(\($0))" } ?? ""))
+  check(abs(item.duration.seconds - total) < 0.1, String(format: "duração %.2f s (esperado %.2f)", item.duration.seconds, total))
   var wrong: [String] = []
-  for p in at { let n = await shown(p.t + 0.5 / fps); if n != p.n { wrong.append(String(format: "%.2f s: quadro %@, esperado %d", p.t, n.map(String.init) ?? "nenhum", p.n)) } }
-  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d repetida(s)", slow * 1000, again) : ": " + wrong.joined(separator: "; "))")
+  for p in at { let n = await d.shown(p.t + 0.5 / fps); if n != p.n { wrong.append(String(format: "%.2f s: quadro %@, esperado %d", p.t, n.map(String.init) ?? "nenhum", p.n)) } }
+  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d refeita(s)", d.slow * 1000, d.again) : ": " + wrong.joined(separator: "; "))")
   await player.seek(to: CMTime(seconds: 4, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
   player.play(); let p0 = Date(); var last = 4.0, stuck = 0.0, mark = Date()
   while Date().timeIntervalSince(p0) < 4 { try? await Task.sleep(nanoseconds: 50_000_000); let now = player.currentTime().seconds; if now > last + 0.001 { last = now; mark = Date() } else { stuck = max(stuck, Date().timeIntervalSince(mark)) } }
   player.pause()
   check(last > 7, String(format: "tocou de 4,00 a %.2f em 4 s", last)); check(stuck < 0.6, String(format: "maior parada: %.2f s", stuck))
   check(item.errorLog()?.events.isEmpty ?? true, "nenhum erro do tocador \(item.errorLog()?.events.map { "\($0.errorStatusCode) \($0.errorComment ?? "")" } ?? [])")
-  player.replaceCurrentItem(with: nil); server.stop()
+  d.close()
 }
 
 @main struct PlayTests {
@@ -114,6 +139,7 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
     } else { check(false, "abriu a porta local") }
 
     await play(p, "inteira", total: total, at: [(0.5, 15), (0, 0), (1.5, 45), (7.9, 237), (3.2, 96), (3.0 + 1 / fps, 91), (3.0, 90), (11, 330), (0, 0)])
+    await cold(p, total: total)
     var gap = p; gap.remove(at: 7)   // o pedaço 7 (6 a 7 s) sumiu do iPhone
     await play(gap, "com um pedaço faltando no meio", total: total - p[7].seconds, at: [(5.5, 165), (6.5, 225), (2, 60)])
     try? FileManager.default.removeItem(at: dir)
