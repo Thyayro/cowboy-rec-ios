@@ -100,6 +100,11 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
   // 0.13.5: TELA LEVE = Log cru (sem LUT/look, sem vinheta, sem névoa/desfoque na tela) e 30 qps gravando (24 com a câmera
   // sob pressão). Só a tela muda: o mestre ProRes e o arquivo recebem todos os quadros, iguais.
   var rawScreen = UserDefaults.standard.object(forKey: "telaCrua") as? Bool ?? true
+  // 0.16.0: medidores de luz. A tabela de cor (cor falsa, estouro) entra no lugar do LUT, e só sem gravar; o histograma lê os quadros rápidos
+  private var assistCube: Data?, assistSize = 33
+  private var fastTap: ((CVPixelBuffer) -> Void)?
+  func setAssist(_ data: Data?, size: Int) { lock.lock(); assistCube = data; assistSize = size; lock.unlock() }
+  func setFastTap(_ f: ((CVPixelBuffer) -> Void)?) { lock.lock(); fastTap = f; lock.unlock() }
   var pressure = 0   // pressão do sistema na câmera: 0 normal, 1 média, 2 séria, 3 crítica, 4 desligando
   var mistLevel = 0   // névoa (0.10.3): 0 = desligada; mesma conta do arquivo (Mist.swift)
   var blurShutter: (() -> Double)?   // obturador sintético agora (s), já sem a exposição real
@@ -235,10 +240,11 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if calibRec.active { calibRec.feed(buffer, pts: pts, stabilized: false) }
     // estabilização própria da tela (só deslocamento; cega ao zoom) — calculada aqui, antes de mostrar
     let lockUsed = lightPreview ? (ZoomLead.on ? lead.used : liveLock.used) : 0
-    lock.lock(); let fr = frozen
+    lock.lock(); let fr = frozen, tapFast = fastTap
     let eisBase: Double = min(0.035, (crop - 1) / 2 - 0.006)
     eis.margin = max(0.005, eisBase - Double(lockUsed)); lock.unlock()
     if fr { return }
+    tapFast?(buffer)
     // durante o zoom a imagem muda de tamanho: a medida de tremor erraria e depois "voltaria" — segura enquanto o zoom anda
     lock.lock(); let zooming = CACurrentMediaTime() - lastZoomMove < 0.2
     // só mede enquanto o zoom pedido mudou há pouco (o conteúdo chega ≤35 ms adiantado e o quadro rápido chega ~40 ms depois):
@@ -766,7 +772,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     let newestFast = zoomTrack.newestPTS
     lock.lock()
     if let zNow, zNow > 0 { zoomHistory.append((now, zNow)); if zoomHistory.count > 600 { zoomHistory.removeFirst(zoomHistory.count - 600) } }
-    let buffer = pending, pts = pendingPTS, sid = pendingSID; pending = nil; let cube = rawScreen ? nil : self.cube, size = cubeSize, orient = orientation, mirror = mirrored
+    let buffer = pending, pts = pendingPTS, sid = pendingSID; pending = nil; let cube = rawScreen ? nil : self.cube, size = cubeSize, orient = orientation, mirror = mirrored, helper = assistCube, helperSize = assistSize
     let zFrame = pts.flatMap { zoomAt($0 + Self.contentLead) }
     let zNewest = newestFast.flatMap { zoomAt($0 + Self.contentLead) }   // conteúdo adiantado ~25 ms em relação ao zoom lido
     let tapT = tapRef, tapDz = tapDZ, zTap = tapRef == nil ? nil : (tapZ ?? tapRef.flatMap { zoomAt($0) }), zDisp30 = zoomAt(now - 1.0 / 30)
@@ -793,6 +799,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if !blurHot { tap.tick(now: now, moving: zoomMovedNow || dMoved) }
     // quente, sem gravar e com o zoom parado há 1 s: a tela a 30 qps (metade do trabalho de GPU da prévia)
     let recNow = recordingNow?() ?? false
+    let assist: Data? = recNow ? nil : helper
     let wantFPS = recNow ? ((rawScreen || pressure >= 2) ? (pressure >= 2 ? 24 : 30) : 60)
       : ((rawScreen || blurHot || pressure >= 2) && now - lastZoomMove > 1.0 && xfade == nil ? 30 : 60)   // 0.13.6: tela leve parada = 30
     if wantFPS != shownFPS { shownFPS = wantFPS; view.preferredFramesPerSecond = wantFPS; Diag.step("screen-fps", ["qps": wantFPS], send: false) }
@@ -802,7 +809,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
       let floorLive = liveName == "tele" ? teleSwitchRaw : (liveName == "wide" ? wideSwitchRaw : 0)
       let liveGeo = ZoomLead.on ? liveLead.g : liveLock.geometry(sensor: liveSid, zoomStep: zStepDraw, half: Float(0.5 / max(1, cropNow)), zNow: zNow ?? 0, now: now, floor: floorLive)
       guard let liveFrame else { return }   // 0.14.12: nunca segura quadro na troca
-      drawLive(view, liveFrame, crop: cropNow, cube: cube, size: size, orient: orient, mirror: mirror, match: lensMatch?.correction(at: livePTS ?? now, lens: LensID.name(liveFrame)) ?? .identity,
+      drawLive(view, liveFrame, crop: cropNow, cube: cube, size: size, assist: assist, assistSize: helperSize, orient: orient, mirror: mirror, match: lensMatch?.correction(at: livePTS ?? now, lens: LensID.name(liveFrame)) ?? .identity,
         geo: liveGeo, shake: corrNow, pts: livePTS, sid: liveSid, now: now, parked: parkedLive, speed: ZoomLead.on ? liveLead.speed : nil, under: liveOld, underGeo: liveLead.under)   // 0.14.1: sem o alinhador antigo; 0.14.5: troca medida contra a velha
       return
     }
@@ -852,7 +859,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     if zoomInstant && tapT == nil, let zN = zNow, zN > 0, let z30 = zDisp30, z30 > 0 { screenSpeed = log(zN / z30) * 30 + dzSpeed }
     let lite = rawScreen
     if blurPreview && !lite, let p = pts { image = previewBlur(image, raw: raw, at: p, orient: orient, mirror: mirror, scale: scale * k * dz, fit: fit, zoomSpeed: screenSpeed) }
-    if !lite {
+    if let assist { image = Self.filtered(image, cube: assist, size: helperSize).cropped(to: fit) }
+    else if !lite {
       image = Self.matched(Self.filtered(image, cube: cube, size: size), lensMatch?.correction(at: pts ?? now, lens: LensID.name(buffer)) ?? .identity).cropped(to: fit)
       image = LensShading.apply(image, lens: LensID.name(buffer), zoom: (zFrame ?? zNow ?? 1) * k * dz)   // vinheta da ultra (0.10.5)
       if mistLevel > 0 { image = Mist.apply(image, level: mistLevel) }
@@ -876,7 +884,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     frames += 1
   }
 
-  private func drawLive(_ view: MTKView, _ buffer: CVPixelBuffer, crop: Double, cube: Data?, size: Int, orient: CGImagePropertyOrientation, mirror: Bool, match: LensCorrection, geo: SwitchGeometry, shake: (Double, Double) = (0, 0), pts: Double? = nil, sid: Int = 0, now: Double = CACurrentMediaTime(), parked: Bool = false, speed: Double? = nil, under: CVPixelBuffer? = nil, underGeo: SwitchGeometry? = nil) {
+  private func drawLive(_ view: MTKView, _ buffer: CVPixelBuffer, crop: Double, cube: Data?, size: Int, assist: Data?, assistSize: Int, orient: CGImagePropertyOrientation, mirror: Bool, match: LensCorrection, geo: SwitchGeometry, shake: (Double, Double) = (0, 0), pts: Double? = nil, sid: Int = 0, now: Double = CACurrentMediaTime(), parked: Bool = false, speed: Double? = nil, under: CVPixelBuffer? = nil, underGeo: SwitchGeometry? = nil) {
     // 0.14.7: medido 18/12 16:07 — depois de chegar o iPhone foi principal → ultra (1 quadro) → principal: a tela não volta pra
     // lente que acabou de deixar por menos de 0,3 s (fica no último quadro mostrado)
     if let lf = liveLeft, sid != 0, sid == lf.sid, now - lf.t < Self.flipGuard { return }
@@ -898,7 +906,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     let lite = rawScreen
     // 0.15.0: rastro pela velocidade que a TELA anda; na tela Log cru, só no zoom (o resto continua leve)
     if blurPreview && (!lite || abs(speed ?? 0) > 0.8), let p = pts { image = previewBlur(image, raw: raw, at: p, orient: orient, mirror: mirror, scale: sc, fit: fit, zoomSpeed: speed) }
-    if !lite {
+    if let assist { image = Self.filtered(image, cube: assist, size: assistSize).cropped(to: fit) }
+    else if !lite {
       image = Self.matched(Self.filtered(image, cube: cube, size: size), match).cropped(to: fit)
       image = LensShading.apply(image, lens: LensID.name(buffer), zoom: (zoomNow?() ?? 1) * max(1, crop))   // vinheta da ultra (0.10.5)
       if mistLevel > 0 { image = Mist.apply(image, level: mistLevel) }

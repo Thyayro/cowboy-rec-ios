@@ -50,6 +50,16 @@ import Foundation
     let lt=ProResPolicy.gbPerMinute(.lt,width:3840,height:2160,fps:30)
     assert(lt > 2.4 && lt < 2.5,"4K LT ~2,46 GB/min")
     assert(ProResFlavor(rawValue:"apcs") == .lt && ProResFlavor.allCases.count == 3)
+    // taxa automática: com o mestre o arquivo leve fica leve; sem ele, mais qualidade; nunca passa de 100 Mb/s nem encolhe abaixo do piso
+    let roomy:Int64=100_000_000_000
+    let withMaster=BitratePolicy.auto(width:3840,height:2160,fps:30,master:true,freeBytes:roomy), alone=BitratePolicy.auto(width:3840,height:2160,fps:30,master:false,freeBytes:roomy)
+    assert(withMaster > 39_000_000 && withMaster < 41_000_000,"4K30 com mestre ~40 Mb/s: \(withMaster)")
+    assert(alone > 69_000_000 && alone < 71_000_000,"4K30 sem mestre ~70 Mb/s: \(alone)")
+    assert(BitratePolicy.auto(width:3840,height:2160,fps:60,master:false,freeBytes:roomy) == 100_000_000)
+    let tight=BitratePolicy.auto(width:3840,height:2160,fps:30,master:false,freeBytes:3_000_000_000), none=BitratePolicy.auto(width:3840,height:2160,fps:30,master:false,freeBytes:0)
+    assert(tight < alone && tight == none && none > 29_000_000,"pouco espaço baixa a taxa até o piso, nunca menos: \(tight) \(none)")
+    assert(BitratePolicy.auto(width:1920,height:1080,fps:30,master:true,freeBytes:roomy) >= 8_000_000)
+    assert(BitratePolicy.minutes(freeBytes:12_800_000_000,bitrate:40_000_000) == 40 && BitratePolicy.minutes(freeBytes:500_000_000,bitrate:40_000_000) == 0)
     print("PASS actual profile selection: no resolution/FPS/HDR downgrade, supported slow-motion rates, fractional FPS and stabilization preference")
   }
 }

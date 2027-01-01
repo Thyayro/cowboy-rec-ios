@@ -14,7 +14,12 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
 
 @MainActor @Observable final class CowboyCloud {
   static let shared = CowboyCloud()
+  #if targetEnvironment(simulator)
+  /// só no simulador do CI: aponta pra um servidor de mentira (nada das fotos e testes chega na produção)
+  static let origin = URL(string: ProcessInfo.processInfo.environment["COWBOY_ORIGIN"] ?? "https://cowboy-editor.ybguyl.easypanel.host")!
+  #else
   static let origin = URL(string: "https://cowboy-editor.ybguyl.easypanel.host")!
+  #endif
   // 0.11.8: a conta confirmada fica lembrada no aparelho. Sem internet o /api/me falha e antes isso zerava o email:
   // o app abria o login (que não carrega offline) e o botão de gravar não gravava. Agora só sai da conta quando o
   // SERVIDOR diz que o login acabou; falha de rede mantém a conta e a gravação vai pro armazenamento do iPhone.
@@ -88,6 +93,7 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
     }
   }
   private func forget() {
+    if let e = email { UserDefaults.standard.set(e, forKey: Self.lastKey) }   // quem vem da 0.15.0 ainda não tem esta chave: sem ela o botão vermelho não gravava
     email = nil; offline = false
     UserDefaults.standard.removeObject(forKey: Self.ownerKey)
   }

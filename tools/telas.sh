@@ -7,7 +7,7 @@ ruim=0
 while read -r cena tempos; do
   [ -z "$cena" ] && continue
   xcrun simctl terminate "$UDID" $ID 2>/dev/null
-  SIMCTL_CHILD_COWBOY_DEMO="$cena" xcrun simctl launch --stdout="/tmp/$cena.out" --stderr="/tmp/$cena.err" "$UDID" $ID > /tmp/pid.txt || { echo "FALHA nao abriu: $cena"; ruim=1; continue; }
+  SIMCTL_CHILD_COWBOY_ORIGIN=http://127.0.0.1:9 SIMCTL_CHILD_COWBOY_DEMO="$cena" xcrun simctl launch --stdout="/tmp/$cena.out" --stderr="/tmp/$cena.err" "$UDID" $ID > /tmp/pid.txt || { echo "FALHA nao abriu: $cena"; ruim=1; continue; }
   n=0
   for s in $tempos; do
     sleep "$s"; n=$((n+1)); f="telas/$cena$([ $n -gt 1 ] && echo "-$n").png"

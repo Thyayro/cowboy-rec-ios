@@ -175,6 +175,9 @@ final class Diary: @unchecked Sendable {
   }
   private func send(last: Bool = false) {
     flush()
+    #if targetEnvironment(simulator)
+    if Demo.on && !Demo.scene.hasPrefix("diario") { return }   // fotos de tela no CI: nada de diário de mentira na VPS
+    #endif
     guard !sending, DeviceStatus.shared.network != .none else { return }   // sem rede: a volta dela chama
     sending = true
     DispatchQueue.main.async {

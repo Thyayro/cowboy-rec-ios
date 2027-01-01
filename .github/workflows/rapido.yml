@@ -18,6 +18,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Tomada inteira com o gravador de verdade (camera e microfone simulados)
         run: bash tools/testa.sh gravacao
+  tocar:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Contas (formato, medidores de luz)
+        run: bash tools/testa.sh contas
+      - name: Assistir sem internet (pedacos do iPhone no tocador de verdade)
+        run: bash tools/testa.sh tocar
   envio:
     runs-on: macos-15
     timeout-minutes: 12

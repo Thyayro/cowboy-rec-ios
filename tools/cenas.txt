@@ -2,3 +2,27 @@ pronto 5
 gravando 4
 problema 4
 ajustes 4
+hud-normal 4
+hud-ruim 4
+hud-cartao 4
+hud-cartao-deitado 4
+hud-avisos 4
+hud-apagada 4
+cine-travar 3
+cine-obturador 3
+cine-pisca 3
+cine-iso 3
+cine-branco 3
+cine-foco 3
+cine-deitado 3
+cine-corfalsa 3
+cine-estouro 3
+cine-histograma 3
+cine-quente 3
+tomadas 6
+tomadas-nuvem 5
+tomadas-semnet 5
+tomada-tocador 22 2
+tomada-log 22
+tomada-cheia 22
+tomadas-miniatura 24

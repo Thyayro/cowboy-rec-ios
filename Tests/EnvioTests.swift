@@ -35,6 +35,7 @@ final class BGUpload: @unchecked Sendable {
   func release(_ k: String) { lock.lock(); claims.remove(k); lock.unlock() }
   func busy(_ k: String) -> Bool { lock.lock(); defer { lock.unlock() }; return claims.contains(k) }
   func hush() {}
+  func fresh() {}
   func bell(cookie: String) { rang += 1 }
   func upload(request r: URLRequest, file: URL, desc: String, low: Bool) {
     guard claim(desc) else { return }
@@ -96,6 +97,15 @@ func same(_ cid: String, _ d: Data, _ what: String) async {
   check(t?["sha"] as? String == FileHash.sha256(d) && t?["status"] as? String == "done", "\(what): arquivo na nuvem igual ao gravado (\(d.count / 1024) KB)")
 }
 func kept(_ root: URL, _ cid: String) -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(cid).path)) ?? []).filter { $0.hasSuffix(".m4s") }.count }
+/// deixa a tomada como a versão antiga deixou: sem estes pedaços, sem índice, marcada como guardada
+func breakTake(_ dir: URL, lose: Range<Int>) {
+  let fm = FileManager.default
+  for s in lose { try? fm.removeItem(at: dir.appendingPathComponent(String(format: "%06d.m4s", s))) }
+  try? fm.removeItem(at: dir.appendingPathComponent("index.txt"))
+  let f = dir.appendingPathComponent("take.json")
+  var m = (try! JSONSerialization.jsonObject(with: Data(contentsOf: f))) as! [String: Any]
+  m["dead"] = "tomada não existe"; m["take"] = "apagada"; m["session"] = "apagada"; try! JSONSerialization.data(withJSONObject: m).write(to: f)
+}
 func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app fechou": esta instância não fala mais com ninguém
 
 @main struct EnvioTests {
@@ -193,9 +203,7 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
       for i in 0..<9 { let p = blob(40_000); d.append(p); c1.push(cid, p, durationMs: (i + 1) * 1000, seconds: 1) }
       c1.close(cid, durationMs: 9000); quit(c1); try? await Task.sleep(nanoseconds: 200_000_000)
       // como a 0.14.2 deixou: sem o pedaço 0, sem índice, marcada como guardada
-      let dir = root.appendingPathComponent(cid); try? FileManager.default.removeItem(at: dir.appendingPathComponent("000000.m4s")); try? FileManager.default.removeItem(at: dir.appendingPathComponent("index.txt"))
-      var m = (try! JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("take.json")))) as! [String: Any]
-      m["dead"] = "tomada não existe"; m["take"] = "apagada"; m["session"] = "apagada"; try! JSONSerialization.data(withJSONObject: m).write(to: dir.appendingPathComponent("take.json"))
+      breakTake(root.appendingPathComponent(cid), lose: 0..<1)
       await ctl("_ctl", ["fora": false]); let c2 = phone(root); UserDefaults.standard.removeObject(forKey: "resgate-teste-\(cid)"); c2.resume(owner: "eu")
       check(await done(c2, cid), "consertada e enviada"); await same(cid, d, "resgate"); c2.freeUp(); try? await Task.sleep(nanoseconds: 200_000_000)
     }),
@@ -242,6 +250,38 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
       await ctl("_ctl", ["fora": true]); let c = phone(root), a = record(c, 4), b = record(c, 4); c.setPaused(a.cid, true); await ctl("_ctl", ["fora": false])
       check(await done(c, b.cid), "a outra subiu"); check(c.list().first { $0.id == a.cid }?.phase == .paused, "a pausada esperou"); c.setPaused(a.cid, false); check(await done(c, a.cid), "voltou e terminou"); await same(a.cid, a.data, "pausada")
       c.discard(a.cid); check(await until(3) { kept(root, a.cid) == 0 }, "apagada só quando mandou")
+    }),
+    ("22 tomada guardada nunca solta pedaço, nem com o iPhone cheio", { root in
+      await ctl("_ctl", ["sempre": 4]); let c = phone(root), (cid, d) = record(c, 9)
+      check(await until(15) { c.list().first { $0.id == cid }?.phase == .kept }, "a nuvem apagou 5 vezes: guardada no iPhone")
+      c.relieve(); c.freeUp(); try? await Task.sleep(nanoseconds: 200_000_000); check(kept(root, cid) == 9, "os 9 pedaços continuam aqui (\(kept(root, cid)))")
+      await ctl("_ctl", ["sempre": -1]); c.retry(cid, owner: "eu"); check(await done(c, cid), "Reenviar terminou"); await same(cid, d, "guardada")
+    }),
+    ("23 anotação feita enquanto a tomada fecha na nuvem", { root in
+      await ctl("_ctl", ["lento": 0.7]); let c = phone(root), (cid, d) = record(c, 4)
+      check(await until(5) { await server(cid)?["next"] as? Int == 4 }, "todos os pedaços lá"); try? await Task.sleep(nanoseconds: 250_000_000)
+      c.setMeta(cid) { $0.note = "no meio" }; check(await done(c, cid), "terminou"); await same(cid, d, "anotação")
+      check(await until(5) { (await server(cid)?["meta"] as? [String: Any])?["note"] as? String == "no meio" }, "a anotação chegou")
+    }),
+    ("24 conserto de tomada que perdeu vários pedaços do começo", { root in
+      let head = Data(base64Encoded: TakeHeader.known.values.first!)!, c1 = phone(root), cid = c1.begin(owner: "eu", title: "antiga", body: settings); var d = head
+      await ctl("_ctl", ["fora": true]); c1.push(cid, head, durationMs: 0)
+      for i in 0..<9 { let p = blob(40_000 + i); if i >= 3 { d.append(p) }; c1.push(cid, p, durationMs: (i + 1) * 1000, seconds: 1) }
+      c1.close(cid, durationMs: 9000); quit(c1); try? await Task.sleep(nanoseconds: 200_000_000); breakTake(root.appendingPathComponent(cid), lose: 0..<4)
+      await ctl("_ctl", ["fora": false]); let c2 = phone(root); c2.resume(owner: "eu"); try? await Task.sleep(nanoseconds: 300_000_000)
+      check(c2.list().first { $0.id == cid }?.phase == .kept, "sozinha não mexe: espera o Reenviar"); c2.retry(cid, owner: "eu")
+      check(await done(c2, cid), "enviada"); await same(cid, d, "o que restou, no lugar certo"); check(kept(root, cid) == 7, "a cópia do iPhone ficou")
+    }),
+    ("25 relógio do iPhone mexido não trava a fila", { root in
+      CloudStream.pace = 1; await ctl("_ctl", ["cheio": 1]); let c = phone(root), (cid, d) = record(c, 4)
+      check(await until(5) { c.list().first { $0.id == cid }?.why.contains("espaço") == true }, "esperando 1 minuto por espaço na nuvem")
+      NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil); check(await done(c, cid, 8), "a mudança de hora solta a espera"); CloudStream.pace = 0.01; await same(cid, d, "relógio")
+    }),
+    ("26 apagada na nuvem com o app fora da tela", { root in
+      await ctl("_ctl", ["fora": true]); let c = phone(root); c.resume(owner: "eu"); let (cid, d) = record(c, 8)
+      try? await Task.sleep(nanoseconds: 200_000_000); await ctl("_ctl", ["fora": false, "some": 3]); c.enterBackground(); var ok = false
+      for _ in 0..<6 where !ok { try? await Task.sleep(nanoseconds: 900_000_000); await c.relay(); ok = await until(2) { await server(cid)?["status"] as? String == "done" } }
+      check(ok, "o app acordado pelo iOS recomeçou e terminou"); await same(cid, d, "2º plano, apagada"); c.leaveBackground()
     }),
   ]
 }

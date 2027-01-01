@@ -77,7 +77,13 @@ struct RecorderView: View {
   @State private var iconAngle: Double = 0
   @State private var noisePanel = false
   @State private var fxOpen = false
-  @State private var discardKept: CloudStream.Kept?   // 0.11.11: apagar gravação guardada no iPhone só com confirmação
+  @State private var statusOpen = false  // cartão com o estado por extenso
+  @State private var dark = false        // tela apagada gravando
+  @State private var takesOpen = false   // Tomadas (nativa)
+  @State private var toGallery = false   // saiu das Tomadas pra Galeria completa (web)
+  @State private var manual: ManualTool?      // ajuste manual aberto (obturador, ISO, branco, foco)
+  @State private var assistOpen = false       // faixa dos medidores de luz
+  @ObservedObject private var assist = AssistState.shared
   @State private var controlsTop: CGFloat = .infinity   // topo dos controles de baixo (coordenada da tela)
   @State private var toolsFrame: CGRect = .zero          // coluna de ferramentas (coordenada da tela)
   @Environment(\.scenePhase) private var phase
@@ -141,12 +147,27 @@ struct RecorderView: View {
           .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 30)
           .frame(maxHeight: .infinity, alignment: .top).padding(.top, 120).allowsHitTesting(false)
       }
+      if statusOpen {
+        StatusCard(live: camera.live, recording: camera.recording, ready: camera.ready, status: camera.status, master: camera.master, mic: camera.micName,
+          format: camera.formatShort, stabilization: NativeCamera.label(camera.activeMode), angle: iconAngle) { statusOpen = false }
+          .frame(maxHeight: .infinity, alignment: .top).padding(.top, Self.topHeight + 8)
+      }
+      HardwareShutter(enabled: shutterKeys, recording: camera.recording, start: { shutter() }, stop: { shutter() }, hint: { flash("Segure pra parar") })
+        .frame(width: 1, height: 1).accessibilityHidden(true)
+      if dark {
+        DarkScreen(live: camera.live, recording: camera.recording, master: camera.master, angle: iconAngle) { why in
+          dark = false
+          if let why, camera.notice.isEmpty { camera.notice = why }   // acendeu sozinha: o motivo fica na tela até o toque
+        }
+      }
       if let toast {
         Text(toast).font(.footnote).padding(.horizontal, 14).padding(.vertical, 9).background(.black.opacity(0.78), in: Capsule())
           .frame(maxHeight: .infinity, alignment: .center).allowsHitTesting(false)
       }
     }
     .tint(gold).preferredColorScheme(.dark).statusBarHidden(true).persistentSystemOverlays(.hidden)
+    .defersSystemGestures(on: camera.recording ? .all : [])   // gravando: um esbarrão na borda não tira o app da tela
+    .onChange(of: dark) { _, on in if camera.masterMode || !on { camera.renderer.paused = on } }   // apagada no modo mestre: nem a prévia é desenhada
     .fullScreenCover(item: $portal, onDismiss: {
       camera.start()   // a câmera volta na hora; a conta confere por fora (antes esperava a internet)
       Task { await cloud.refresh(); if let owner = cloud.owner { camera.recoverSaved(owner: owner) } }
@@ -170,16 +191,20 @@ struct RecorderView: View {
     .fullScreenCover(isPresented: $arPresentation, onDismiss: { camera.start() }) { NativeARRecorderView() }
     .fullScreenCover(isPresented: $photoMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { PhotoCameraView { photoMode = false } }
     .fullScreenCover(isPresented: $scanMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { Scan3DView { scanMode = false } }
+    .fullScreenCover(isPresented: $takesOpen, onDismiss: { takesClosed() }) { takesCover }
     .task {
       #if targetEnvironment(simulator)
       if Demo.on { updateAngle(); Demo.run(camera); if Demo.scene == "ajustes" { settings = true }; return }
       #endif
+      ScreenDim.restore()   // o app fechou com a tela apagada: devolve o brilho
       Diag.live = { [weak camera] in camera?.liveState() ?? [:] }
       Diag.install(); Diag.step("open")
       if UIApplication.shared.applicationState != .background { Diag.onScreen(true) }
       UIDevice.current.beginGeneratingDeviceOrientationNotifications()
       UIApplication.shared.isIdleTimerDisabled = true
       DeviceStatus.shared.start(); ProResUploader.shared.start()
+      AssistState.shared.attach(camera) { [weak r = camera.renderer] data, size in r?.setAssist(data, size: size) }
+      camera.renderer.setFastTap { AssistState.shared.histogram.take($0) }
       camera.spaceMeta = { [tools, camera] in tools.meta(zoom: camera.zoom, fov: camera.fieldOfView) }
       camera.onStreamTake = { cid in Task { @MainActor in IGModule.shared.recordingFinished(cid: cid) } }
       camera.onLiveStarted = { Task { @MainActor in IGModule.shared.liveStarted() } }
@@ -214,7 +239,10 @@ struct RecorderView: View {
       if value != .inactive { Diag.onScreen(value == .active) }
       if value == .background { camera.close(); CloudStream.shared.enterBackground(); ProResUploader.shared.handOff(); MotionHub.shared.stop() }
       if value == .active { CloudStream.shared.leaveBackground(); ProResUploader.shared.resumeFront() }   // 0.13.2: de volta à tela, o laço normal reassume (qualquer tela)
-      if value == .active && portal == nil && !arPresentation && !photoMode && !scanMode { camera.start(); Task { await cloud.refresh() } }
+      if value == .active && portal == nil && !arPresentation && !photoMode && !scanMode {
+        if !takesOpen { camera.start() }   // no tocador a câmera continua fechada (ela segura o som e esquenta junto)
+        Task { await cloud.refresh() }
+      }
     }
   }
 
@@ -222,7 +250,7 @@ struct RecorderView: View {
   private func videoRect(_ size: CGSize) -> CGRect {
     let full = CGRect(origin: .zero, size: size)
     guard size.height > size.width else { return Geometry.fit(camera.videoSize, in: full) }
-    let top = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow?.safeAreaInsets.top ?? 47) + 74
+    let top = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow?.safeAreaInsets.top ?? 47) + Self.topHeight
     let area = CGRect(x: 0, y: top, width: size.width, height: max(100, size.height - top))
     var r = Geometry.fit(camera.videoSize, in: area)
     r.origin.y = area.minY
@@ -233,43 +261,77 @@ struct RecorderView: View {
   private var controls: some View {
     VStack(spacing: 0) {
       topBar
-      HStack(alignment: .top) {
-        if !camera.recording { toolColumn.transition(.opacity) }
-        Spacer()
-      }.padding(.leading, 10).padding(.top, 10)
-      Spacer()
-      VStack(spacing: 0) {
-        if let panel, !camera.recording { panelView(panel).padding(.bottom, 10) }
-        if fxOpen { fxPanel.padding(.bottom, 6).transition(.opacity) }
-        fxPill.padding(.bottom, 2)   // efeitos e zoom (ícones) em destaque na prévia
-        lensBar.padding(.bottom, 8)   // também gravando: tocar = zoom até a lente (0.8.1)
-        if (!camera.recording && stream.pendingMB > 1) || (camera.recording && (stream.health == .offline || stream.health == .slow || stream.health == .error)) { uploadLine.padding(.bottom, 8) }
-        if !camera.recording && !camera.finishing { modeRow.padding(.bottom, 2) }
-        bottomRow.padding(.bottom, 2)
-      }
-      .background(GeometryReader { g in Color.clear.preference(key: ControlsTopKey.self, value: g.frame(in: .global).minY) })
+      // avisos empurram as colunas pra baixo: nada fica coberto
+      Banners(notice: Binding(get: { camera.notice }, set: { camera.notice = $0 }), openTakes: camera.recording ? nil : { openTakes() })
+        .padding(.horizontal, 12).padding(.top, 8)
+      columns
+      bottomControls
     }
     .onPreferenceChange(ControlsTopKey.self) { controlsTop = $0 }
     .onPreferenceChange(ToolsFrameKey.self) { toolsFrame = $0 }
     .animation(.easeOut(duration: 0.18), value: camera.recording)
     .animation(.easeOut(duration: 0.18), value: panel)
     .animation(.easeOut(duration: 0.18), value: fxOpen)
+    .animation(.easeOut(duration: 0.18), value: manual)
+    .animation(.easeOut(duration: 0.18), value: assistOpen)
+    // uma faixa aberta por vez
+    .onChange(of: panel) { _, v in if v != nil { fxOpen = false; manual = nil; assistOpen = false } }
+    .onChange(of: fxOpen) { _, v in if v { panel = nil; manual = nil; assistOpen = false } }
+    .onChange(of: manual) { _, v in if v != nil { panel = nil; fxOpen = false; assistOpen = false } }
+    .onChange(of: assistOpen) { _, v in if v { panel = nil; fxOpen = false; manual = nil } }
   }
+  /// esquerda: ferramentas (ou, gravando, apagar a tela e marcar) · direita: luz, cor e foco na mão. Ocupa o que sobrar no meio: nunca
+  /// empurra a barra de cima nem o botão de gravar pra fora da tela
+  private var columns: some View {
+    HStack(alignment: .top, spacing: 0) {
+      if camera.recording { recordColumn.transition(.opacity) } else { toolColumn.transition(.opacity) }
+      if !camera.recording { HistogramView(model: assist.histogram).padding(.top, 4) }
+      Spacer(minLength: 0)
+      VStack(spacing: 0) {
+        if !camera.recording {
+          KitRound(icon: "paintpalette.fill", on: assist.assist != .off || assist.histogramOn, angle: iconAngle, label: "Medidores de luz") { assistOpen.toggle() }
+        }
+        ManualColumn(values: ManualValues(camera), open: $manual, angle: iconAngle)
+      }
+      .contentShape(Rectangle()).onTapGesture {}   // vão entre os ícones não vira foco
+    }
+    .padding(.horizontal, 10).padding(.top, 10)
+    .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+  }
+  private var bottomControls: some View {
+    let focused = manual != nil || (assistOpen && !camera.recording)   // com uma régua aberta, o resto sai da frente
+    return VStack(spacing: 0) {
+      if !camera.recording { AssistLegend(state: assist).padding(.bottom, 6) }
+      if assistOpen && !camera.recording { AssistPanel(state: assist).padding(.bottom, 8) }
+      if let manual { ManualPanel(tool: manual, values: ManualValues(camera), camera: camera, angle: iconAngle).padding(.bottom, 8) }
+      if let panel, !camera.recording {
+        if panel == .lut && camera.masterMode { lockNote }
+        panelView(panel).padding(.bottom, 10)
+      }
+      if fxOpen { if camera.masterMode { lockNote }; fxPanel.padding(.bottom, 6).transition(.opacity) }
+      if !focused { fxPill.padding(.bottom, 2) }   // efeitos e zoom (ícones) em destaque na prévia
+      lensBar.padding(.bottom, 8)   // também gravando: tocar = zoom até a lente (0.8.1)
+      if !camera.recording && !focused && stream.pendingMB > 1 { uploadLine.padding(.bottom, 2) }   // gravando, a faixa de cima já diz
+      if !camera.recording && !camera.finishing { modeRow.padding(.bottom, 2) }
+      bottomRow.padding(.bottom, 2)
+    }
+    .background(GeometryReader { g in Color.clear.preference(key: ControlsTopKey.self, value: g.frame(in: .global).minY) })
+  }
+  /// modo mestre: o que esta faixa muda de verdade
+  private var lockNote: some View { LockNote(log: camera.logEnabled, rawScreen: camera.rawScreen).padding(.horizontal, 12).padding(.bottom, 6) }
+  static let topHeight: CGFloat = 84   // 4 + botões 38 + medidor 12 + estado 18 + respiros; a imagem começa logo abaixo
   private var topBar: some View {
-    VStack(spacing: 4) {
-      HStack(spacing: 10) {
-        Circle().fill(healthColor).frame(width: 8, height: 8).padding(8).background(.white.opacity(0.12), in: Circle())
+    VStack(spacing: 2) {
+      HStack(spacing: 8) {
         Button { settings = true } label: {
-          HStack(spacing: 4) {
-            Text(camera.formatShort).font(.system(size: 13, weight: .bold))
-            if camera.logEnabled { Text("LOG").font(.system(size: 10, weight: .heavy)).padding(.horizontal, 4).padding(.vertical, 1).background(Color.purple, in: RoundedRectangle(cornerRadius: 3)) }
-            if ProResPrefs.enabled { Text("PRORES").font(.system(size: 10, weight: .heavy)).padding(.horizontal, 4).padding(.vertical, 1).background(Color.blue, in: RoundedRectangle(cornerRadius: 3)) }
-            if !camera.logEnabled && camera.hdrEnabled { Text("HDR").font(.system(size: 10, weight: .heavy)).padding(.horizontal, 4).padding(.vertical, 1).background(Color.orange, in: RoundedRectangle(cornerRadius: 3)) }
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).opacity(0.7)
+          HStack(spacing: 5) {
+            Text(camera.formatShort).font(.system(size: 13, weight: .bold)).lineLimit(1).fixedSize()
+            FormatBadges(log: camera.logEnabled, hdr: camera.hdrEnabled, master: camera.master)
+            if !ig.enabled { Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).opacity(0.7) }   // com o botão do Instagram falta largura
           }.foregroundStyle(.white).padding(.horizontal, 10).padding(.vertical, 6).background(.white.opacity(0.12), in: Capsule())
         }.disabled(camera.recording)
         Spacer()
-        LiveClock(live: camera.live).font(.system(size: 16, weight: .semibold, design: .monospaced)).foregroundStyle(.white).rotationEffect(.degrees(abs(iconAngle) == 90 ? 0 : iconAngle))
+        LiveClock(live: camera.live).font(.system(size: 16, weight: .semibold, design: .monospaced)).fixedSize().foregroundStyle(.white).rotationEffect(.degrees(abs(iconAngle) == 90 ? 0 : iconAngle))
           .padding(.horizontal, 10).padding(.vertical, 4).background(camera.recording ? rec : .white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         Spacer()
         if camera.torchAvailable {
@@ -285,39 +347,25 @@ struct RecorderView: View {
         }
         Button { settings = true } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .semibold)).frame(width: 34, height: 34).background(.white.opacity(0.12), in: Circle()).foregroundStyle(.white).frame(width: 46, height: 46).contentShape(Rectangle()) }.buttonStyle(.plain).disabled(camera.recording).accessibilityLabel("Ajustes")
       }
-      LiveMeter(model: camera.meterModel, noiseOn: camera.noiseLevel != .off) { withAnimation(.easeOut(duration: 0.15)) { noisePanel.toggle() } }
+      .frame(height: 38)   // o toque dos botões continua com 46
+      LiveMeter(model: camera.meterModel, noiseOn: camera.noiseLevel != .off && !camera.masterMode) { withAnimation(.easeOut(duration: 0.15)) { noisePanel.toggle() } }
       if noisePanel {
         HStack(spacing: 6) {
           Text("Redutor de ruído").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
-          ForEach(NoiseReducer.Level.allCases, id: \.rawValue) { l in
-            pill(l.label, camera.noiseLevel == l) { camera.setNoise(l); DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { withAnimation { noisePanel = false } } }
+          if camera.masterMode { Text("desligado: no modo mestre o som é gravado puro").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1).minimumScaleFactor(0.8).frame(height: 32) }
+          else {
+            ForEach(NoiseReducer.Level.allCases, id: \.rawValue) { l in
+              pill(l.label, camera.noiseLevel == l) { camera.setNoise(l); DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { withAnimation { noisePanel = false } } }
+            }
           }
         }.padding(.vertical, 2)
       }
-      Text(statusLine).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.75)).lineLimit(1).minimumScaleFactor(0.8)
+      StatusStrip(live: camera.live, recording: camera.recording, ready: camera.ready, status: camera.status, master: camera.master, mic: camera.micName, angle: iconAngle) { statusOpen.toggle() }
     }
-    .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
-    .frame(height: noisePanel ? 112 : 74, alignment: .top)
+    .padding(.horizontal, 12).padding(.top, 4)
+    .frame(height: noisePanel ? Self.topHeight + 38 : Self.topHeight, alignment: .top)
     .background(Color.black.ignoresSafeArea(edges: .top))
   }
-  private var statusLine: String {
-    if !camera.ready { return camera.status }
-    var parts = ["v" + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"), "Estab. \(NativeCamera.label(camera.activeMode))"]
-    if camera.logEnabled { parts.append(camera.rawLog ? "Apple Log (cru)" : "Apple Log → prévia Rec.709") }
-    if !LookPreset.named(camera.lookID).neutral { parts.append("look \(LookPreset.named(camera.lookID).label)") }
-    parts.append(camera.recording ? (stream.line.isEmpty ? (cloud.offline ? "sem internet — gravando no iPhone" : "gravando direto na nuvem") : stream.line) : (cloud.offline ? "sem internet — grava no iPhone" : "grava direto na nuvem"))
-    if camera.bake709 && (camera.logEnabled || camera.hdrEnabled || !LookPreset.named(camera.lookID).neutral) { parts.append("arquivo Rec.709 + look") }
-    return parts.joined(separator: " · ")
-  }
-  private var healthColor: Color {
-    switch stream.health {
-    case .ok: return .green
-    case .slow: return .yellow
-    case .offline, .error: return rec
-    case .idle: return cloud.email == nil ? rec : .green
-    }
-  }
-
   // ---------------------------------------------------------------- ferramentas (chaves independentes, como no Rec web)
   private func isOn(_ t: CameraTool) -> Bool {
     switch t {
@@ -342,6 +390,14 @@ struct RecorderView: View {
     case .frame: tools.frame = on ? (UserDefaults.standard.string(forKey: "lastFrame") ?? "reels") : ""
     case .aspect: tools.aspect = on ? (UserDefaults.standard.string(forKey: "lastAspect") ?? "9:16") : "livre"
     }
+  }
+  /// gravando: apagar a tela (bateria e calor em tomada longa) e marcar o trecho bom (a marca vai com a tomada pra galeria)
+  private var recordColumn: some View {
+    VStack(spacing: 0) {
+      KitRound(icon: "moon.fill", angle: iconAngle, label: "Apagar a tela") { statusOpen = false; dark = true }
+      KitRound(icon: "star.fill", angle: iconAngle, label: "Marcar trecho bom") { Kit.tap(.medium); camera.addMark("boa"); flash("Trecho marcado como bom") }
+    }
+    .contentShape(Rectangle()).onTapGesture {}
   }
   private var toolColumn: some View {
     VStack(spacing: 0) {
@@ -508,14 +564,19 @@ struct RecorderView: View {
     .disabled(!camera.ready)
     .opacity(camera.zoomPresets.isEmpty ? 0 : 1)
   }
+  /// o que falta subir; tocar abre a fila
   private var uploadLine: some View {
-    HStack(spacing: 6) {
-      Image(systemName: stream.health == .offline ? "icloud.slash" : "icloud.and.arrow.up").font(.system(size: 11, weight: .bold))
-      Text(stream.line.isEmpty ? "Subindo pra nuvem" : stream.line).lineLimit(1)
-      if stream.pendingMB > 1 { Text(String(format: "· %.0f MB na fila%@", stream.pendingMB, stream.diskMB > 1 ? " (iPhone)" : "")) }
-    }
-    .font(.system(size: 11, weight: .semibold)).foregroundStyle(stream.health == .offline || stream.health == .error ? rec : stream.health == .slow ? .yellow : .white.opacity(0.85))
-    .padding(.horizontal, 10).padding(.vertical, 4).background(Color.black.opacity(0.45), in: Capsule())
+    Button { openTakes() } label: {
+      HStack(spacing: 6) {
+        Image(systemName: stream.health == .offline ? "icloud.slash" : "icloud.and.arrow.up").font(.system(size: 11, weight: .bold))
+        Text(stream.line.isEmpty ? "Subindo pra nuvem" : stream.line).lineLimit(1)
+        Text("· " + Kit.size(Int64(stream.pendingMB * 1_000_000))).fixedSize()
+        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).opacity(0.7)
+      }
+      .font(.system(size: 11, weight: .semibold)).foregroundStyle(stream.health == .offline || stream.health == .error ? rec : stream.health == .slow ? .yellow : .white.opacity(0.85))
+      .padding(.horizontal, 10).padding(.vertical, 4).background(Color.black.opacity(0.45), in: Capsule())
+      .padding(.vertical, 8).padding(.horizontal, 12).contentShape(Rectangle())
+    }.buttonStyle(.plain).disabled(camera.finishing).accessibilityLabel("Fila de envio")
   }
   // rodapé SEM fundo: só os três botões sobre a imagem. Área de toque (0.9.2): gravar = 150 pt de largura na faixa inteira,
   // PARAR (gravando) = 220 pt; galeria e câmera = 84 pt; o resto da faixa engole o toque (nunca vira foco/luz)
@@ -533,7 +594,7 @@ struct RecorderView: View {
   }
   private var bottomRow: some View {
     HStack(spacing: 0) {
-      Button { open(.library) } label: {
+      Button { openTakes() } label: {
         Group {
           if let thumb = camera.lastThumb {
             Image(uiImage: thumb).resizable().scaledToFill().frame(width: 50, height: 50).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -544,7 +605,7 @@ struct RecorderView: View {
           }
         }.rotationEffect(.degrees(iconAngle))
           .frame(width: 84, height: 100).contentShape(Rectangle())
-      }.buttonStyle(.plain).opacity(camera.recording ? 0 : 1).disabled(camera.recording || camera.finishing).accessibilityLabel("Galeria")
+      }.buttonStyle(.plain).opacity(camera.recording ? 0 : 1).disabled(camera.recording || camera.finishing).accessibilityLabel("Tomadas")
       Spacer(minLength: 0)
       Button(action: shutter) {
         ZStack {
@@ -572,28 +633,7 @@ struct RecorderView: View {
     NavigationStack {
       Form {
         NativeCameraSettings(camera: camera, configuringDisabled: camera.recording || camera.finishing || !camera.ready)
-        Section("Direto na nuvem (VPS)") {
-          Picker("Taxa de gravação", selection: Binding(get: { camera.bitrateChoice }, set: { camera.setBitrate($0) })) {
-            ForEach(NativeCamera.bitrates.indices, id: \.self) { i in Text(NativeCamera.bitrates[i].label).tag(i) }
-          }.disabled(camera.recording)
-          Text("Cada segundo gravado é salvo no iPhone na hora e sobe pra biblioteca da VPS (MP4 fragmentado com recibo). Um pedaço só sai do iPhone depois do recibo da nuvem; se a nuvem recusar, a gravação fica guardada aqui e só você apaga. 4K 60 em HEVC ≈ 50–80 Mb/s: no 4G, use 35 ou 20 Mb/s pra não acumular fila.").font(.caption2)
-          Text(stream.line.isEmpty ? "Sem envios pendentes" : stream.line).font(.caption)
-          if stream.pendingMB > 0.5 { Text(String(format: "Na fila: %.0f MB (%.0f MB guardados no iPhone)", stream.pendingMB, stream.diskMB)).font(.caption) }
-          Button("Retomar envios") { Task { await cloud.refresh(); CloudStream.shared.kick() } }
-          if !stream.kept.isEmpty {
-            Text("Guardadas no iPhone (a nuvem recusou)").font(.caption.bold()).foregroundStyle(rec)
-            ForEach(stream.kept) { k in
-              VStack(alignment: .leading, spacing: 4) {
-                Text("\(k.title) · \(String(format: "%.0f MB", k.mb))").font(.caption)
-                Text(k.why).font(.caption2).foregroundStyle(.secondary)
-                HStack {
-                  Button("Reenviar") { if let owner = cloud.email { CloudStream.shared.retry(k.id, owner: owner) } }.buttonStyle(.bordered).disabled(cloud.email == nil)
-                  Button("Apagar do iPhone", role: .destructive) { discardKept = k }.buttonStyle(.bordered)
-                }
-              }
-            }
-          }
-        }
+        SendSettings(camera: camera) { settings = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { openTakes() } }
         Section("Conta e biblioteca") {
           Text(cloud.email ?? "Você ainda não entrou na conta")
           Text(cloud.status).font(.caption)
@@ -612,12 +652,14 @@ struct RecorderView: View {
           }.disabled(camera.recording || camera.finishing)
           Text("O botão 3D da câmera é o guia pelo giroscópio (gira em volta). Este modo rastreia também o deslocamento (ARKit) e manda as poses pro Blender; usa os formatos do ARKit, sem Apple Log nem estabilização.").font(.caption2)
         }
+        Section { Text("Cowboy Rec \(Self.version)").font(.caption).foregroundStyle(.secondary) }
       }.navigationTitle("Câmera").toolbar { Button("OK") { settings = false } }
-      .alert("Apagar do iPhone?", isPresented: Binding(get: { discardKept != nil }, set: { if !$0 { discardKept = nil } }), presenting: discardKept) { k in
-        Button("Apagar de vez", role: .destructive) { CloudStream.shared.discard(k.id); discardKept = nil }
-        Button("Cancelar", role: .cancel) { discardKept = nil }
-      } message: { k in Text("\(k.title) (\(String(format: "%.0f MB", k.mb))) não está na nuvem. Apagando aqui, essa gravação some pra sempre.") }
     }.presentationDetents([.medium, .large])
+  }
+
+  static var version: String {
+    let i = Bundle.main.infoDictionary
+    return "\(i?["CFBundleShortVersionString"] as? String ?? "?") (\(i?["CFBundleVersion"] as? String ?? "?"))"
   }
 
   // ---------------------------------------------------------------- ações
@@ -625,10 +667,28 @@ struct RecorderView: View {
     if camera.recording { UIImpactFeedbackGenerator(style: .medium).impactOccurred(); camera.stopRecording(); return }
     guard let owner = cloud.owner else { open(.account); return }
     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    withAnimation(.easeOut(duration: 0.15)) { panel = nil }
+    withAnimation(.easeOut(duration: 0.15)) { panel = nil; assistOpen = false; statusOpen = false }
     camera.record(owner: owner, aspect: tools.aspect, look: LookPreset.named(camera.lookID))
   }
   private func open(_ destination: CowboyPortal) { camera.close(); portal = destination }
+  /// a tela abre na hora e a câmera fecha por baixo: ligada, ela segura o som e esquenta junto com o 4K do tocador
+  private func openTakes() {
+    guard !camera.recording, !camera.finishing else { return }
+    panel = nil; fxOpen = false; statusOpen = false; manual = nil; assistOpen = false; takesOpen = true
+    camera.renderer.paused = true; MotionHub.shared.stop(); camera.close()
+  }
+  private var takesCover: some View {
+    TakesView(owner: cloud.owner, openGallery: { toGallery = true; takesOpen = false }, close: { takesOpen = false })
+  }
+  private func takesClosed() {
+    camera.renderer.paused = false
+    if toGallery { toGallery = false; open(.library) } else { camera.start() }
+  }
+  /// os botões do aparelho (volume, Controle da Câmera, gimbal) só gravam com a câmera na frente; com outra tela por cima o volume volta a ser volume
+  private var shutterKeys: Bool {
+    let covered = settings || igOpen || photoMode || scanMode || arPresentation || takesOpen || portal != nil
+    return camera.ready && !camera.finishing && !covered
+  }
   // o quadrado e o sol ficam 3 s depois do último toque/arrasto (como no iPhone) e somem devagar
   private func holdFocusUI() {
     focusToken += 1; let tk = focusToken
@@ -648,6 +708,37 @@ struct RecorderView: View {
     let angle: Double = o == .landscapeLeft ? 180 : o == .landscapeRight ? 0 : o == .portraitUpsideDown ? 270 : 90
     if angle != interfaceAngle { interfaceAngle = angle }
     camera.setPreviewAngle(angle)
+  }
+}
+
+/// ENVIO (Ajustes): o que está acontecendo, as chaves que valem na hora e o caminho pra fila de verdade, que mora nas Tomadas
+struct SendSettings: View {
+  @ObservedObject var camera: NativeCamera
+  let openTakes: () -> Void
+  @ObservedObject private var stream = CloudStream.shared
+  @State private var wifi = CloudStream.wifiOnly
+  @State private var paused = CloudStream.pausedAll
+  @State private var again = NativeCamera.autoResume
+  var body: some View {
+    Section("Envio pra nuvem") {
+      Text(stream.line.isEmpty ? "Tudo na nuvem" : stream.line).font(.subheadline)
+      Button("Ver tomadas e fila", action: openTakes).disabled(camera.recording || camera.finishing)
+      Button("Tentar enviar agora") { Task { await CowboyCloud.shared.refresh(); CloudStream.shared.kick(); ProResUploader.shared.wake() } }.disabled(paused)
+      Toggle("Enviar só no Wi-Fi", isOn: $wifi).onChange(of: wifi) { _, v in CloudStream.wifiOnly = v }
+      Toggle("Pausar todos os envios", isOn: $paused).onChange(of: paused) { _, v in CloudStream.pausedAll = v; if !v { ProResUploader.shared.wake() } }
+      if paused { Text("Nada sobe até você desligar esta chave. As gravações ficam no iPhone.").font(.caption2).foregroundStyle(.orange) }
+      Text(camera.masterMode
+        ? "Gravando, tudo fica no iPhone e nada sobe: o aparelho trabalha só pro arquivo. Ao parar, a tomada sobe sozinha. A cópia do iPhone só sai depois que a nuvem confirma a tomada inteira."
+        : "Cada segundo é salvo no iPhone na hora e sobe enquanto grava. A cópia do iPhone só sai depois que a nuvem confirma a tomada inteira.").font(.caption2)
+    }
+    Section("Gravação") {
+      Picker("Taxa de gravação", selection: Binding(get: { camera.bitrateChoice }, set: { camera.setBitrate($0) })) {
+        ForEach(NativeCamera.bitrates.indices, id: \.self) { i in Text(NativeCamera.bitrates[i].label).tag(i) }
+      }.disabled(camera.recording)
+      Text("Automática: a melhor taxa pro formato; com pouco espaço no iPhone ela baixa sozinha pra caber mais tempo. Não muda o mestre ProRes.").font(.caption2)
+      Toggle("Voltar a gravar sozinho", isOn: $again).onChange(of: again) { _, v in NativeCamera.autoResume = v }
+      Text("Se uma ligação ou o sistema interromper a câmera no meio, a gravação recomeça sozinha em outra tomada assim que a câmera volta.").font(.caption2)
+    }
   }
 }
 

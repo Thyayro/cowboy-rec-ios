@@ -27,6 +27,24 @@ jobs:
         run: swiftc -O Sources/ZoomKernel.swift Sources/SwitchAligner.swift Sources/ZoomLead.swift Sources/FileLead.swift Tests/ZoomLeadTests.swift -o /tmp/zoomlead && /tmp/zoomlead
       - name: Verify motion blur math (tela, arquivo e render da VPS)
         run: swiftc -O Sources/MotionBlur.swift Tests/MotionBlurTests.swift -o /tmp/motionblur && /tmp/motionblur
+      - name: Verify light meters (cor falsa, estouro, histograma)
+        run: bash tools/testa.sh contas
+  tomada:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nenhum quadro perdido e som inteiro (gravador de verdade, camera e microfone simulados)
+        run: bash tools/testa.sh gravacao
+  envio:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Envio contra servidor que falha de proposito (sem rede, corte, recusa)
+        run: bash tools/testa.sh envio
+      - name: Assistir sem internet (pedacos do iPhone no tocador de verdade)
+        run: bash tools/testa.sh tocar
   build:
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 20
@@ -35,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Generate project
-        run: brew install xcodegen && xcodegen generate
+        run: bash tools/projeto.sh
       - name: Verify Metal shader (compiled at runtime on the iPhone)
         run: python3 tools/extract_shader.py /tmp/bake.metal && xcrun -sdk iphoneos metal -c /tmp/bake.metal -o /tmp/bake.air && python3 tools/extract_shader.py /tmp/warp.metal Sources/FrameWarp.swift && xcrun -sdk iphoneos metal -c /tmp/warp.metal -o /tmp/warp.air && echo SHADER OK
       - name: Build native camera

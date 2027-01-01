@@ -17,6 +17,7 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private var claims: [String: Int] = [:]   // de quem é cada pedaço: -1 = o app, na tela; senão, o número da tarefa no iOS
   private var seen: [Int: Int64] = [:]      // bytes de cada tarefa na última olhada
   private var ready = false, watching = false
+  private var idle = 0                      // levas (ou campainhas) seguidas sem nenhum pedaço aceito
   var finishEvents: (() -> Void)?
 
   lazy var session: URLSession = {
@@ -98,6 +99,11 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     task.resume()
     return true
   }
+  /// saiu do app agora
+  func fresh() { lock.lock(); idle = 0; lock.unlock() }
+  /// nada entra (login vencido, tomada apagada lá, servidor fora)? Insistir na hora seria mandar tudo de novo sem parar, gastando bateria e
+  /// plano de dados: depois de 2 tentativas seguidas a campainha espera 30 s, 1 min, 2… até 1 h. Um pedaço aceito zera.
+  private var patience: Double { lock.lock(); defer { lock.unlock() }; return idle <= 2 ? 0 : min(3600, 30 * pow(2, Double(min(idle - 3, 7)))) }
   func bell(cookie: String) {
     guard !busy("sino") else { return }
     let f = FileManager.default.temporaryDirectory.appendingPathComponent("sino.json")
@@ -105,7 +111,7 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var r = URLRequest(url: URL(string: "/api/rec-diag", relativeTo: CloudStream.origin)!.absoluteURL)
     r.httpMethod = "POST"; r.setValue("text/plain", forHTTPHeaderField: "Content-Type")
     r.allowsCellularAccess = !CloudStream.wifiOnly
-    upload(request: r, file: f, desc: "sino", low: false)
+    start(r, f, "sino", tries: 0, priority: URLSessionTask.highPriority, wait: patience)
   }
 
   // 0.14.3 (10/12): a descrição leva também o arquivo e a tentativa ("cid|seq\tcaminho\tn"), pra o pedaço que FALHOU
@@ -143,7 +149,8 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     if !(200..<300).contains(code), !CloudStream.shared.onScreen, retryIfTransient(task, error: error, code: code) { return }
     lock.lock(); if claims[Self.key(desc)] == id { claims[Self.key(desc)] = nil }; lock.unlock()
     let json = body.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
-    if desc == "sino" { if (200..<300).contains(code) { Self.relay {} }; return }
+    if desc == "sino" { if (200..<300).contains(code) { lock.lock(); idle += 1; lock.unlock(); Self.relay {} }; return }
+    if (200..<300).contains(code), !desc.hasPrefix("side|"), !desc.hasPrefix("stop|") { lock.lock(); idle = 0; lock.unlock() }
     if desc.hasPrefix("prores|") || desc.hasPrefix("parte|") { ProResUploader.shared.bgDone(desc: desc, code: code, json: json); return }
     if desc.hasPrefix("side|") || desc.hasPrefix("stop|") { CloudStream.shared.bgMetaDone(desc: desc, code: code, json: json); return }
     let parts = desc.split(separator: "|")
@@ -153,13 +160,19 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   /// o iOS acordou o app escondido: aproveita os segundos que ele dá pra entregar o que ainda falta (inclusive a próxima leva do mestre)
   private static func relay(_ done: @escaping @Sendable () -> Void) {
     Task.detached(priority: .userInitiated) {
+      // app na tela (mesmo com a fila ainda carregando): quem sobe é ele. Ligar o modo de 2º plano aqui deixava a fila da tela parada
+      guard await MainActor.run(body: { UIApplication.shared.applicationState == .background }) else { CloudStream.shared.kick(); ProResUploader.shared.kick(); done(); return }
       let work = Task { await CloudStream.shared.relay(); await ProResUploader.shared.relay() }
       let limit = Task { try? await Task.sleep(nanoseconds: 20_000_000_000); work.cancel() }
       await work.value; limit.cancel(); done()
     }
   }
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-    Self.relay { DispatchQueue.main.async { self.finishEvents?(); self.finishEvents = nil } }
+    let done: @Sendable () -> Void = { DispatchQueue.main.async { self.finishEvents?(); self.finishEvents = nil } }
+    lock.lock(); idle += 1; let n = idle; lock.unlock()
+    // a leva terminou e nada entrou, de novo: a campainha chama mais tarde
+    if n > 3 { bell(cookie: ""); done(); return }
+    Self.relay(done)
   }
 }
 
@@ -168,6 +181,7 @@ final class CowboyAppDelegate: NSObject, UIApplicationDelegate {
     // aqui, e não na tela: quando o iOS abre o app escondido a tela pode nem existir, e o envio precisa da conta do mesmo jeito
     CloudStream.shared.cookieProvider = { await CowboyCloud.shared.cookieNow() }
     CloudStream.shared.ownerProvider = { await MainActor.run { CowboyCloud.shared.owner } }
+    CloudStream.shared.opens = { await TakeOpener.opens($0) }   // tomada resgatada só sobe se o vídeo abrir de verdade
     ProResUploader.shared.cookieProvider = { await CowboyCloud.shared.cookieNow() }
     DeviceStatus.shared.start()
     BGUpload.shared.wake()   // recria a sessão de 2º plano: resultados que chegaram com o app fechado são entregues aqui

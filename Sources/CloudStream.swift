@@ -84,6 +84,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     var busy = false               // registrando ou fechando (um por vez)
     var holdUntil = Date.distantPast, fails = 0, rounds = 0
     var note = "", live = false
+    var told: Meta?                // a anotação que foi junto com o último "terminou"
     let ink = NSLock()             // índice no disco
     init(m: Manifest, dir: URL) { self.m = m; self.dir = dir }
     func has(_ s: Int) -> Bool { local.contains(s) || mem[s] != nil }
@@ -118,6 +119,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   private var first: String?            // "enviar primeiro"
   private var samples: [(at: Date, bytes: Int)] = []
   private var diskFail = 0, touched = false, handing = false, handAgain = false
+  private var rescuing = Set<String>()  // tomadas sendo consertadas agora
   private var noParts = Date.distantPast // servidor sem a rota de partes: até quando mandar inteiro
   private var cutAt = Date.distantPast   // o caminho derrubou um pedaço inteiro: por 10 min os grandes vão em partes
   private var calm = 0                  // rede caindo: um pedaço por vez até 3 chegarem seguidos (4 juntos em rede ruim = nenhum termina)
@@ -140,6 +142,15 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     self.root = root
     try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     Self.noBackup(root)
+    // mexeram no relógio do iPhone: as esperas são por hora, e uma hora que não chega mais travaria a fila
+    NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: nil) { [weak self] _ in
+      guard let self else { return }
+      self.sync {
+        self.netHold = .distantPast; self.loginHold = .distantPast; self.lastTry = .distantPast; self.noParts = .distantPast; self.cutAt = .distantPast; self.wakeAt = nil
+        for t in self.takes { t.holdUntil = .distantPast }
+      }
+      self.kick()
+    }
     #if canImport(UIKit)
     NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
       guard let self else { return }
@@ -367,14 +378,15 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     for t in drop { try? FileManager.default.removeItem(at: t.dir) }
     if !drop.isEmpty { Diag.step("copia-liberada", ["tomadas": drop.count, "livre_gb": Double(free) / 1e9]); touch(); DeviceStatus.shared.refresh() }
   }
-  /// espaço no fim, gravando: saem as cópias confirmadas e, se ainda for preciso, os pedaços que a nuvem já tem (nunca o pedaço 0)
-  func relieve() {
+  /// espaço no fim, gravando: saem as cópias confirmadas e, só quando o disco já recusou gravar, os pedaços que a nuvem já tem (nunca o pedaço 0)
+  func relieve(pieces: Bool = true) {
     var urls: [URL] = [], dirs: [URL] = []
     sync {
       for t in takes where t.spare { dirs.append(t.dir) }
       takes.removeAll(where: \.spare)
-      if dirs.isEmpty {
-        for t in takes { for s in t.local.sorted() where s > 0 && s < (t.next ?? 0) { urls.append(pieceURL(t.dir, s)); t.local.remove(s); t.m.freed = max(t.m.freed ?? -1, s) } }
+      if dirs.isEmpty, pieces {
+        // guardada = a nuvem perdeu a tomada: o recibo antigo não vale mais, e o que está aqui é tudo que existe
+        for t in takes where t.m.dead == nil && t.m.take != nil { for s in t.local.sorted() where s > 0 && s < (t.next ?? 0) { urls.append(pieceURL(t.dir, s)); t.local.remove(s); t.m.freed = max(t.m.freed ?? -1, s) } }
       }
     }
     if !urls.isEmpty { for t in sync({ takes.filter { $0.m.freed != nil } }) { save(t) } }   // primeiro a ficha, depois o arquivo
@@ -681,11 +693,12 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     throw Fail.again(Double(min(30, 2 * round)), "a nuvem ainda está conferindo")
   }
   private func confirmed(_ t: Take) {
-    sync { t.m.done = Date(); t.m.dead = nil; t.m.metaSent = true; t.note = ""; if first == t.m.cid { first = nil } }
+    // anotou enquanto o "terminou" estava no caminho: a anotação nova ainda tem de ir
+    sync { t.m.done = Date(); t.m.dead = nil; t.m.metaSent = t.m.meta == t.told; t.note = ""; if first == t.m.cid { first = nil } }
     save(t)
     Diag.step("tomada-na-nuvem", ["cid": t.m.cid, "take": t.m.take ?? "", "pedacos": t.m.produced, "mb": t.total / 1_000_000, "mbps": String(format: "%.1f", uploadMbps)])
     io.async { self.trimCache() }
-    touch()
+    touch(); if sync({ t.owes }) { kick() }
   }
   /// arquivo de acompanhamento em partes de até 8 MB (giroscópio de uma hora passa do limite do servidor)
   private func sendSide(_ take: String, _ kind: String, _ url: URL, _ size: Int, _ cookie: String) async throws {
@@ -708,6 +721,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       var b: [String: Any] = ["take": t.m.take ?? "", "chunks": t.m.produced, "duration_ms": t.m.durationMs, "reason": t.m.cut ?? "iPhone nativo — direto na nuvem"]
       if let a = t.m.a0 { b["a0"] = a }; if let v = t.m.v0 { b["v0"] = v }
       if t.info.count == t.m.produced { b["bytes"] = t.total }   // ficha antiga (0.15.0) não sabe o total: a nuvem confere só os pedaços
+      t.told = t.m.meta
       if let m = t.m.meta, !m.isEmpty { b["meta"] = m.json }
       return b
     }
@@ -716,7 +730,9 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     guard let take = sync({ t.m.take }) else { return }
     for kind in sync({ t.m.late ?? [] }) {
       let url = sideFile(t.m.cid, kind: kind)
-      if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue, size > 0 { try await sendSide(take, kind, url, size, cookie) }
+      if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue, size > 0 {
+        do { try await sendSide(take, kind, url, size, cookie) } catch Fail.gone { }   // apagada de propósito na galeria: nada a completar (nem a mandar de novo)
+      }
       sync { t.m.late?.removeAll { $0 == kind }; t.m.sides = (t.m.sides ?? []) + [kind] }; save(t)
     }
     guard sync({ t.m.metaSent == false }) else { return }
@@ -739,7 +755,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
   /// recusa definitiva: a tomada sai da fila mas FICA no iPhone
   private func dead(_ t: Take, _ why: String) {
     spill(t)
-    sync { t.m.dead = why }
+    sync { t.m.dead = why; t.next = nil; t.held = [] }
     save(t)
     Diag.step("stream-guardada", ["cid": t.m.cid, "por": why, "pedacos": t.local.count, "memoria": t.mem.count])
     touch()
@@ -766,9 +782,11 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     let list = sync { takes.filter { $0.m.dead != nil && !$0.has(0) && $0.local.contains(1) } }
     for t in list {
       let key = "resgate-\(Diag.version)-\(t.m.cid)"
-      guard !UserDefaults.standard.bool(forKey: key) else { continue }
+      guard !UserDefaults.standard.bool(forKey: key), sync({ rescuing.insert(t.m.cid).inserted }) else { continue }
       Task.detached { [weak self] in
-        guard let self, await self.repair(t) else { return }
+        guard let self else { return }
+        defer { self.sync { _ = self.rescuing.remove(t.m.cid) } }
+        guard await self.repair(t) else { return }
         UserDefaults.standard.set(true, forKey: key)
         self.sync { self.renewed(t); t.m.renew = (t.m.renew ?? 0) + 1; t.m.dead = nil }
         self.save(t); self.touch(); self.kick()
@@ -777,15 +795,20 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     }
   }
   private func repair(_ t: Take) async -> Bool {
-    guard sync({ !t.has(0) && t.local.contains(1) }) else { return false }
+    guard let p = sync({ t.has(0) ? nil : t.local.filter { $0 > 0 }.min() }) else { return false }
     for h in TakeHeader.candidates(t.m.body, root: root) {
-      guard let p1 = try? Data(contentsOf: pieceURL(t.dir, 1)) else { return false }
+      guard let p1 = try? Data(contentsOf: pieceURL(t.dir, p)) else { return false }
       let probe = FileManager.default.temporaryDirectory.appendingPathComponent("resgate-\(t.m.cid).mp4")
       defer { try? FileManager.default.removeItem(at: probe) }
       guard (try? (h + p1).write(to: probe)) != nil, await opens?(probe) == true else { continue }
       guard Self.write(h, to: pieceURL(t.dir, 0)) else { return false }
-      sync { t.local.insert(0); t.info[0] = Piece(bytes: h.count, ms: 0, sha: FileHash.sha256(h)); t.m.keep = true }
-      note(t, 0); save(t)
+      // o que tinha saído do iPhone e a nuvem perdeu vira trecho vazio: o resto toca no lugar certo
+      sync {
+        t.local.insert(0); t.info[0] = Piece(bytes: h.count, ms: 0, sha: FileHash.sha256(h)); t.m.keep = true; t.m.freed = nil
+        for i in 1..<max(1, p) { t.info[i] = Piece(bytes: 0, ms: 0, sha: Self.emptySha) }
+      }
+      for i in 0..<max(1, p) { note(t, i) }
+      save(t)
       Diag.step("cabecalho-refeito", ["cid": t.m.cid, "pedacos": t.local.count])
       return true
     }
@@ -795,7 +818,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
 
   // ------------------------------------------------------------------ app fora da tela: quem sobe é o iOS (BGUpload)
   func enterBackground() {
-    sync { bgMode = true }
+    sync { bgMode = true }; BGUpload.shared.fresh()
     #if canImport(UIKit)
     DispatchQueue.main.async {
       guard self.background == .invalid else { return }
@@ -889,6 +912,8 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
       // o "terminou" já tinha chegado e este era o pedaço que faltava: a nuvem fechou sozinha
       if json["fechada"] as? Bool == true, json["status"] as? String == "done", sync({ t.m.closed && t.m.done == nil && (t.next ?? 0) >= t.m.produced }) { confirmed(t) }
     }
+    // recusado (login, tomada apagada lá): pergunta à nuvem antes de mandar qualquer pedaço de novo
+    if (400..<500).contains(code), let t = sync({ find(cid) }) { sync { t.next = nil } }
     if !sync({ bgMode }) { kick() }
   }
   func bgMetaDone(desc: String, code: Int, json: [String: Any]) {
@@ -901,7 +926,7 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     guard status == "done" else { return }
     if let t { if (json["chunks"] as? Int ?? t.m.produced) >= t.m.produced { confirmed(t) } }
     else if var m = manifest(root.appendingPathComponent(p[1])), (json["chunks"] as? Int ?? Int.max) >= max(m.produced, 1) {
-      m.done = Date(); m.metaSent = true
+      m.done = Date(); m.metaSent = m.meta == nil   // com anotação, a próxima abertura confirma (o "terminou" pode ter saído antes dela)
       if let d = try? JSONEncoder().encode(m) { _ = Self.write(d, to: root.appendingPathComponent(p[1]).appendingPathComponent("take.json")) }
     }
   }

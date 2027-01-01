@@ -9,10 +9,46 @@ enum Demo {
   static let scene = ProcessInfo.processInfo.environment["COWBOY_DEMO"] ?? ""
   static var on: Bool { !scene.isEmpty }
   /// cena com tela própria (as da câmera voltam nil e o app abre normal)
-  @MainActor static func screen() -> AnyView? { nil }
+  @MainActor static func screen() -> AnyView? { hud(scene) ?? cinema(scene) ?? takes(scene) }
+  @MainActor private static func cinema(_ s: String) -> AnyView? {
+    switch s {
+    case "cine-travar": return cineManual(.lock, manual: false, locked: true)
+    case "cine-obturador": return cineManual(.shutter)
+    case "cine-pisca": return cineManual(.shutter, shutter: 240)
+    case "cine-iso": return cineManual(.iso, recording: true)
+    case "cine-branco": return cineManual(.white)
+    case "cine-foco": return cineManual(.focus)
+    case "cine-deitado": return cineManual(nil, angle: 90)
+    case "cine-corfalsa": return cineAssist(.falseColor)
+    case "cine-estouro": return cineAssist(.clip, iso: 400)
+    case "cine-histograma": return cineAssist(.off, histogram: true, iso: 400)
+    case "cine-quente": return cineHot()
+    default: return nil
+    }
+  }
+  @MainActor private static func takes(_ s: String) -> AnyView? {
+    switch s {
+    case "tomadas": return tomadasLista()
+    case "tomadas-nuvem": return tomadasNuvem()
+    case "tomadas-semnet": return tomadasNuvem(offline: true)
+    case "tomada-tocador": return tomadaTocador()
+    case "tomada-log": return tomadaTocador(raw: true)
+    case "tomada-cheia": return tomadaCheia()
+    case "tomadas-miniatura": return tomadasMiniatura()
+    default: return nil
+    }
+  }
 
+  /// diário do aparelho de ponta a ponta contra o servidor de mentira (tools/diario.sh confere o que chegou)
+  @MainActor private static func diary() {
+    DeviceStatus.shared.start(); Diag.install(); Diag.onScreen(true)
+    guard scene == "diario-a" else { return }
+    for i in 0..<40 { Diag.step("teste", ["i": i]) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { for i in 40..<60 { Diag.step("teste", ["i": i]) } }
+  }
   /// põe a câmera no estado da cena e liga a carta de teste na prévia
   @MainActor static func run(_ camera: NativeCamera) {
+    if scene.hasPrefix("diario") { diary(); return }
     feed(camera.renderer)
     let stream = CloudStream.shared, device = DeviceStatus.shared
     switch scene {

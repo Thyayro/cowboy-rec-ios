@@ -250,13 +250,14 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   // Pedir nova gravação nesse meio-tempo vale: ela entra assim que a anterior fecha, e nada do toque novo se perde.
   private let stopLock = NSLock()
   private var stopCount = 0, stopTapAt = 0.0                  // stopLock
+  private var toldCount = 0                                   // stopLock: só os PARAR da pessoa (o app saindo da tela não conta)
   private var captureClock: CMClock?                          // stopLock: relógio que carimba quadros e som
   private var heard: (pts: Double, host: Double) = (0, 0)     // stopLock: fim do último som e quando chegou
   // só a fila dos quadros, daqui até `camLog`
   private let audioRing = AudioRing(seconds: SegmentWriter.preRollSeconds)
-  private var window = TakeWindow(), tailGen = 0, curTake = 0, marked = false, spaceWarned = false
+  private var window = TakeWindow(), tailGen = 0, curTake = 0, toldBase = 0, marked = false, spaceWarned = false
   private var afterTail: [() -> Void] = []
-  private var memWarn: [Double] = [], hotSince: Double?, frameAt = 0.0
+  private var memWarn: [Double] = [], noBufAt: [Double] = [], hotSince: Double?, frameAt = 0.0
   private var camLog: CamLog?
   // só a thread principal, daqui até `master`
   private var takeNo = 0, mounting = 0
@@ -270,7 +271,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   @Published private(set) var takeCid: String?                // tomada na nuvem em andamento (ou a última)
   let live = CameraLive(), meterModel = AudioMeterModel()
   static let spaceStart: Int64 = 800_000_000, spaceStop: Int64 = 500_000_000, spaceWarn: Int64 = 2_000_000_000
-  /// volta a gravar sozinho depois de uma interrupção curta (ligação, câmera reiniciada)
+  /// volta a gravar sozinho, em outra tomada, quando a câmera volta de uma interrupção de até 3 min (ligação, câmera reiniciada)
   static var autoResume: Bool { get { UserDefaults.standard.object(forKey: "retomarSozinho") as? Bool ?? true } set { UserDefaults.standard.set(newValue, forKey: "retomarSozinho") } }
   /// trechos da tela pra análise de zoom (leitura da GPU na thread da tela): só quando ligado em Ajustes
   static var sendClips: Bool { get { UserDefaults.standard.bool(forKey: "trechosTela") } set { UserDefaults.standard.set(newValue, forKey: "trechosTela") } }
@@ -345,6 +346,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] n in
       let err = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "?"
       Diag.step("session-error", ["err": err])
+      self?.publish { self?.ready = false }   // a retomada espera a câmera voltar (retryRunning avisa)
       self?.dataQueue.async { self?.breakTake("a câmera do iPhone reiniciou", resume: true) }
       self?.retryRunning(0)
     }
@@ -773,6 +775,9 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       if self.writer != nil { self.afterTail.append(go) } else { go() }
     }
   }
+  /// montar tomada: gravar/parar/gravar bem rápido põe duas montagens na fila. Se a anterior acabou de entrar no ar (e já vai parar), esta
+  /// espera ela fechar; senão o gravador dela seria trocado no meio, sem fechar o arquivo
+  private func mountWhenFree(_ action: @escaping () -> Void) { whenFree { if self.isRecording { self.mountWhenFree(action) } else { action() } } }
   // o AVFoundation recusa configuração inválida com exceção (fecharia o app): vira erro comum
   private func guarded(_ action: () throws -> Void) throws {
     var thrown: Error?
@@ -1190,6 +1195,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       if self.pressureLevel >= 3 { if let h = self.hotSince { if now - h > 20 { self.dropMaster("o iPhone chegou no limite do calor") } } else { self.hotSince = now } } else { self.hotSince = nil }
       if now - self.frameAt > 4 {
         Diag.step("camera-parada", ["s": String(format: "%.1f", now - self.frameAt), "calor": Self.thermalName(), "pressao": self.pressureLevel])
+        self.publish { self.ready = false }   // idem: só volta a gravar com a câmera ligada de novo
         self.breakTake("a câmera parou de mandar imagem", resume: true)
         self.queue.async {
           guard self.wanted, !self.session.isInterrupted else { return }
@@ -1343,9 +1349,12 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
   }
   /// põe no ar a tomada já montada; PARAR pedido enquanto ela montava vale do mesmo jeito
-  private func install(_ no: Int, since n: Int, _ body: @escaping () -> Void) {
+  private func install(_ no: Int, since n: Int, told: Int, _ body: @escaping () -> Void) {
     dataQueue.async {
-      self.curTake = no; self.window = TakeWindow(); self.marked = false; self.spaceWarned = false; self.memWarn = []; self.hotSince = nil; self.frameAt = CACurrentMediaTime()
+      if self.writer != nil { Diag.step("tomada-por-cima"); self.endTake() }   // nunca troca um gravador aberto sem fechar
+      self.tailGen += 1   // o prazo do PARAR de uma tomada antiga nunca fecha esta
+      self.toldBase = told
+      self.curTake = no; self.window = TakeWindow(); self.marked = false; self.spaceWarned = false; self.memWarn = []; self.noBufAt = []; self.hotSince = nil; self.frameAt = CACurrentMediaTime()
       body()
       DeviceStatus.shared.setRecording(true)
       self.publish { if self.mounting == no { self.mounting = 0 } }
@@ -1363,14 +1372,16 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   /// a tomada foi cortada por fora (ligação, câmera reiniciou, gravador falhou): fecha o que há, avisa e, se der, volta a gravar
   private func breakTake(_ why: String, resume: Bool) {   // fila dos quadros
     guard writer != nil else { return }
-    let asked = window.stopAt != nil, at = CameraLive.clock(elapsedMs / 1000), now = CACurrentMediaTime()
+    let asked = window.stopAt != nil, at = CameraLive.clock(elapsedMs / 1000), now = CACurrentMediaTime(), base = toldBase
     if !asked { window.stop(at: clockNow) }
     Diag.step("tomada-cortada", ["por": why, "em": at, "ja_parando": asked, "volta": resume])
     endTake()
     guard !asked else { return }
     publish {
       self.notice = "A gravação parou em \(at): \(why). O que foi filmado está salvo."
-      if resume { self.resumeWant = (why, now); self.tryResume() }
+      // a pessoa tocou em PARAR enquanto esta fechava: não volta a gravar
+      self.stopLock.lock(); let told = self.toldCount != base; self.stopLock.unlock()
+      if resume && !told { self.resumeWant = (why, now); self.tryResume() }
     }
   }
   private func tryResume() {   // thread principal
@@ -1418,6 +1429,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         self.beginStop(at: at, immediate: false)
       } else if free < Self.spaceWarn, !self.spaceWarned {
         self.spaceWarned = true
+        DispatchQueue.global(qos: .utility).async { CloudStream.shared.relieve(pieces: false) }   // cópias que a nuvem já confirmou inteiras dão lugar à gravação
         self.publish { self.notice = String(format: "Pouco espaço: %.1f GB livres no iPhone. A gravação para sozinha, com tudo salvo, antes de encher.", Double(free) / 1e9) }
       }
     }
@@ -1454,8 +1466,8 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     let fxLive = motionBlur && !fxRender && !masterOn, fxRend = motionBlur && fxRender && !masterOn, fxDeg = blurAngle   // 0.13.8: modo mestre sem efeitos
     let mistL = Mist.level(mistLevel)
     let horizon: Double? = rotation.map { Double($0.videoRotationAngleForHorizonLevelCapture) }   // lido na thread principal
-    stopLock.lock(); let myStop = stopCount; stopLock.unlock()
-    whenFree {
+    stopLock.lock(); let myStop = stopCount, myTold = toldCount; stopLock.unlock()
+    mountWhenFree {
       guard self.configured, self.session.isRunning, !self.session.isInterrupted, let cam = self.device else { self.notStarted(no, "a câmera não está ligada"); return }
       let freeNow = DeviceStatus.shared.freeBytes
       guard freeNow > Self.spaceStart else { self.notStarted(no, String(format: "o iPhone tem só %.1f GB livres. Libere espaço", Double(freeNow) / 1e9)); return }
@@ -1529,7 +1541,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
           do { try JSONEncoder().encode(owner).write(to: localFile.appendingPathExtension("owner"), options: .atomic) } catch { pro?.abandon("a gravação não começou"); throw error }
           let m = NativeCaptureMetadata(width: profile.width, height: profile.height, frameRate: profile.fps, hdr: self.requestedHDR, codec: self.requestedCodec.rawValue, lens: self.name(cam), stabilization: Self.label(mode), colorProfile: colorProfile, convertRec709: convert, captureMode: "avfoundation-file")
           try? JSONEncoder().encode(m).write(to: localFile.appendingPathExtension("capture"), options: .atomic)
-          self.install(no, since: myStop) {
+          self.install(no, since: myStop, told: myTold) {
             let pre = self.audioRing.snapshot(); writer.preload(pre); pro?.preload(pre)   // o som de antes do toque
             self.proRec = pro; self.camLog = nil
             self.recBaker = baker; self.recMist = mistFile
@@ -1570,7 +1582,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             Diag.step("ig-live-writer", ["w": lw, "h": lh, "bake": baker != nil])
           } catch { Diag.step("ig-live-writer-fail", ["err": error.localizedDescription]); uplink.close() }
         }
-        self.install(no, since: myStop) {
+        self.install(no, since: myStop, told: myTold) {
           // o som de antes do toque: a imagem começa com o quadro que a estabilização ainda estava segurando
           let pre = self.audioRing.snapshot(); writer.preload(pre); pro?.preload(pre); liveW?.preload(pre)
           self.proRec = pro; self.camLog = report
@@ -1688,8 +1700,9 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   /// PARAR: a tela responde na hora; o arquivo fecha quando chega o quadro do instante do toque. `now` = sem esperar (app saindo da tela)
   func stopRecording(now immediate: Bool = false) {
     let at = clockNow
-    stopLock.lock(); stopCount += 1; stopTapAt = at; stopLock.unlock()
-    publish { self.resumeWant = nil; if self.recording { self.recording = false; self.finishing = true } }
+    stopLock.lock(); stopCount += 1; if !immediate { toldCount += 1 }; stopTapAt = at; stopLock.unlock()
+    // ligação atendida tira o app da tela: o pedido de voltar a gravar continua valendo (até 3 min)
+    publish { if !immediate { self.resumeWant = nil }; if self.recording { self.recording = false; self.finishing = true } }
     dataQueue.async { self.beginStop(at: at, immediate: immediate) }
   }
   private func beginStop(at t: Double, immediate: Bool) {   // fila dos quadros
@@ -1960,8 +1973,10 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     if why == (kCMSampleBufferDroppedFrameReason_FrameWasLate as String) { capLate += 1 }
     else if why == (kCMSampleBufferDroppedFrameReason_OutOfBuffers as String) {
       capNoBuf += 1
-      // câmera sem buffer = memória no fim. O mestre ProRes sai pra o arquivo principal não perder mais nenhum quadro
-      if writer != nil, recStart != nil, let pr = proRec, pr.running, capNoBuf - capNoBufBase >= 3 || (memWarn.last.map { CACurrentMediaTime() - $0 < 20 } ?? false) { dropMaster("o iPhone ficou sem memória") }
+      // câmera sem buffer = memória no fim. O mestre ProRes sai pra o arquivo principal não perder mais nenhum quadro. Só quando é de
+      // verdade: 3 em 10 s (quadro solto, minutos depois do outro, não tira o mestre do resto da tomada)
+      let t = CACurrentMediaTime(); noBufAt = noBufAt.filter { t - $0 < 10 } + [t]
+      if writer != nil, recStart != nil, let pr = proRec, pr.running, noBufAt.count >= 3 || (memWarn.last.map { t - $0 < 20 } ?? false) { dropMaster("o iPhone ficou sem memória") }
     }
   }
 

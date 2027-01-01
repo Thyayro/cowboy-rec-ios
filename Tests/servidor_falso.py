@@ -9,7 +9,7 @@ S = {}
 def zera():
     S.clear()
     S.update(sessions={}, takes={}, cids={}, n=0, hits=0, log=[], falha=0.0, fora=False, cheio=0, estraga=0, some=-1, incompleto=0, antigo=False,
-             corta=0, ruim='', proxy404=0, login=True, rnd=random.Random(7), simult=0, pico=0)
+             corta=0, ruim='', proxy404=0, sempre=-1, lento=0, login=True, rnd=random.Random(7), simult=0, pico=0)
 
 
 zera()
@@ -76,6 +76,8 @@ class H(http.server.BaseHTTPRequestHandler):
         b = self.rfile.read(n) if n else b''
         if len(b) < n:
             return self.cai()
+        if S['lento'] and u.path == '/api/rec/stop':   # a resposta do "terminou" demora
+            time.sleep(S['lento'])
         with L:
             if S['proxy404'] > 0:              # servidor reiniciando: quem responde é o proxy
                 S['proxy404'] -= 1
@@ -162,7 +164,7 @@ class H(http.server.BaseHTTPRequestHandler):
         fim = {'done': True} if parte else {}
         if t['status'] != 'recording' and seq >= t['next']:
             return self.sai(409, {'error': 'tomada já fechada', 'next': t['next']})
-        if seq == S['some']:
+        if seq in (S['some'], S['sempre']):
             S['some'] = -1; S['takes'].clear(); S['sessions'].clear(); S['cids'].clear()
             return self.sai(404, {'error': 'tomada não existe', 'gone': True})
         if seq < t['next']:

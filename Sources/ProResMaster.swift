@@ -251,9 +251,10 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
         let json = d.appendingPathComponent(f.replacingOccurrences(of: ".mov", with: ".json"))
         if FileManager.default.fileExists(atPath: json.path) { continue }
         let url = d.appendingPathComponent(f), seq = Int(f.dropFirst(4).dropLast(4)) ?? 0
-        let dur = (try? await AVURLAsset(url: url).load(.duration)).map { $0.seconds } ?? 0
+        var dur = (try? await AVURLAsset(url: url).load(.duration)).map { $0.seconds } ?? 0
+        if !(dur > 0) { try? await Task.sleep(nanoseconds: 1_000_000_000); dur = (try? await AVURLAsset(url: url).load(.duration)).map { $0.seconds } ?? 0 }   // pode ser só o iOS ocupado
         fixed += 1
-        if !(dur > 0) { try? FileManager.default.removeItem(at: url); continue }
+        if !(dur > 0) { setAside(url, cid: t.cid); continue }
         let seg = Seg(seq: seq, frames: Int((dur * t.fps).rounded()), dropped: 0, v0: 0, vEnd: dur, a0: nil, samples: 0, audioSkip: 0, ok: false)
         if let data = try? JSONEncoder().encode(seg) { try? data.write(to: json, options: .atomic) }
       }
@@ -262,6 +263,18 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
       save(t)
       Diag.step("prores-recuperado", ["cid": t.cid, "pedacos": n])
     }
+  }
+  /// o app fechou no meio de um pedaço do mestre: ele não abre, mas tem até 2 s de imagem. Sai da tomada (senão ela nunca fecha) e fica
+  /// guardado até a pessoa exportar ou apagar em Ajustes. Gravador preparado e não usado (só o cabeçalho) não tem o que guardar.
+  static let brokenDir = root.deletingLastPathComponent().appendingPathComponent("CowboyProResQuebrados")
+  static func broken() -> [URL] { ((try? FileManager.default.contentsOfDirectory(at: brokenDir, includingPropertiesForKeys: [.fileSizeKey])) ?? []).sorted { $0.lastPathComponent < $1.lastPathComponent } }
+  static func size(_ u: URL) -> Int64 { Int64(((try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize) ?? 0) }
+  private func setAside(_ url: URL, cid: String) {
+    let bytes = Self.size(url)
+    guard bytes >= 1_000_000 else { try? FileManager.default.removeItem(at: url); return }
+    try? FileManager.default.createDirectory(at: Self.brokenDir, withIntermediateDirectories: true); CloudStream.noBackup(Self.brokenDir)
+    try? FileManager.default.moveItem(at: url, to: Self.brokenDir.appendingPathComponent("\(cid)_\(url.lastPathComponent)"))
+    Diag.step("prores-pedaco-quebrado", ["cid": cid, "pedaco": url.lastPathComponent, "mb": bytes / 1_000_000])
   }
   /// reconfere o PC de casa e solta a fila (abrir o app, voltar o Wi-Fi, fim de tomada)
   func wake() {
@@ -507,8 +520,11 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
     sync { hidden = true }
     // saiu do app gravando: a tomada fecha na fila dos quadros; a impressão digital só é calculada com a gravação parada
     for _ in 0..<40 where RecGate.recording { try? await Task.sleep(nanoseconds: 100_000_000) }
-    guard !CloudStream.pausedAll, DeviceStatus.shared.network != .none, let cookie = await cookieProvider?(), !cookie.isEmpty else { return }
+    guard !CloudStream.pausedAll, let cookie = await cookieProvider?(), !cookie.isEmpty else { return }
+    // sem internet: a campainha acorda o app quando ela voltar (antes só tocava se a gravação da galeria também estivesse esperando)
+    guard DeviceStatus.shared.network != .none else { if scan().total > 0 { BGUpload.shared.bell(cookie: cookie) }; return }
     let toPC = destination(), fm = FileManager.default
+    var dark = false
     try? fm.createDirectory(at: Self.partDir, withIntermediateDirectories: true)
     let used = ((try? fm.contentsOfDirectory(at: Self.partDir, includingPropertiesForKeys: [.fileSizeKey])) ?? []).reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     var room = min(Self.window, DeviceStatus.shared.freeBytes / 3) - used, n = 0, gb = 0.0
@@ -520,7 +536,9 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
         let meta = d.appendingPathComponent(f), mov = d.appendingPathComponent(f.replacingOccurrences(of: ".json", with: ".mov"))
         guard let seq = Int(f.dropFirst(4).dropLast(5)), !BGUpload.shared.busy("prores|\(t.cid)|\(seq)"), !BGUpload.shared.busy(prefix: "parte|\(t.cid)|\(seq)|"),
               let size = (try? mov.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap({ $0 }), size > 0, let s = autoreleasepool(invoking: { self.hashed(meta) }) else { continue }
-        if toPC == nil, let there = await partsThere(cid: t.cid, seg: s, size: size, cookie: cookie) {
+        var there: (offs: Set<Int>, done: Bool)?
+        if toPC == nil { do { there = try await partsThere(cid: t.cid, seg: s, size: size, cookie: cookie) } catch { dark = true; break takes } }
+        if toPC == nil, let there {
           if there.done { _ = receipt(cid: t.cid, seq: seq, sha: s.sha256!); continue }
           let base = partRequest(cid: t.cid, seg: s, take: t, size: size, cookie: cookie)
           guard let h = try? FileHandle(forReadingFrom: mov) else { continue }
@@ -541,14 +559,18 @@ final class ProResUploader: ObservableObject, @unchecked Sendable {
       }
       if t.closed, t.doneTo == nil, !files.contains(where: { $0.hasPrefix("seg_") }) { try? await done(t, cookie: cookie) }
     }
+    if dark { BGUpload.shared.bell(cookie: cookie) }   // a VPS não respondeu: tenta de novo mais tarde
     if n > 0 { Diag.step("prores-2o-plano", ["pedacos": n, "gb": String(format: "%.2f", gb), "destino": toPC != nil ? "pc" : "vps"]) }
   }
   /// o que a VPS já tem deste pedaço (nil = servidor sem a rota de partes)
-  private func partsThere(cid: String, seg s: Seg, size: Int, cookie: String) async -> (offs: Set<Int>, done: Bool)? {
+  private func partsThere(cid: String, seg s: Seg, size: Int, cookie: String) async throws -> (offs: Set<Int>, done: Bool)? {
     var r = URLRequest(url: URL(string: "/api/rec/prores/part?cid=\(cid)&seq=\(s.seq)&size=\(size)&sha=\(s.sha256 ?? "")", relativeTo: Self.origin)!.absoluteURL)
     r.timeoutInterval = 10; r.setValue(cookie, forHTTPHeaderField: "Cookie")
-    guard let (body, resp) = try? await http.data(for: r), (resp as? HTTPURLResponse)?.statusCode == 200, let j = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any], let offs = j["offs"] as? [Int] else { return nil }
-    return (Set(offs), j["done"] as? Bool == true && j["sha256"] as? String == s.sha256)
+    let (body, resp) = try await http.data(for: r), code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+    let j = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    if code == 404, j != nil { return nil }   // só isto é servidor antigo. Rede fraca, login vencido ou VPS reiniciando não: o pedaço de ~190 MB iria inteiro, e o proxy corta aos 60 s
+    guard code == 200, let got = j, let offs = got["offs"] as? [Int] else { throw Wait(text: "Mestre ProRes: a VPS não respondeu agora (\(code))", seconds: 10) }
+    return (Set(offs), got["done"] as? Bool == true && got["sha256"] as? String == s.sha256)
   }
   /// RECIBO do pedaço inteiro (impressão digital igual): só agora ele sai do iPhone
   private func receipt(cid: String, seq: Int, sha: String) -> Bool {
@@ -598,6 +620,13 @@ struct ProResSettingsSection: View {
   @State private var on = ProResPrefs.enabled
   @State private var home = ProResPrefs.home
   @State private var away = ProResPrefs.away
+  @State private var broken = ProResUploader.broken()
+  @State private var askDelete = false
+  private var brokenText: String {
+    let n = broken.count, bytes: Int64 = broken.reduce(0) { $0 + ProResUploader.size($1) }
+    let what = n == 1 ? "1 pedaço do mestre ficou incompleto" : "\(n) pedaços do mestre ficaram incompletos"
+    return "O app fechou gravando e \(what) (\(Kit.size(bytes))). A gravação normal tem esse trecho. Fica aqui até você decidir."
+  }
   var body: some View {
     Section("Mestre ProRes (armazenamento)") {
       Toggle("Gravar mestre ProRes (Apple Log 10 bits)", isOn: $on).disabled(recording)
@@ -623,6 +652,15 @@ struct ProResSettingsSection: View {
       if !up.line.isEmpty { Text(up.line).font(.caption2) }
       if !up.notice.isEmpty { Text(up.notice).font(.caption2).foregroundStyle(.orange) }
       Button("Procurar o PC / retomar envio") { ProResUploader.shared.wake() }
+      if !broken.isEmpty {
+        Text(brokenText).font(.caption)
+        ForEach(broken, id: \.self) { u in ShareLink("Exportar \(u.lastPathComponent.suffix(14))", item: u) }
+        Button("Apagar do iPhone", role: .destructive) { askDelete = true }
+          .confirmationDialog("Apagar os pedaços incompletos?", isPresented: $askDelete, titleVisibility: .visible) {
+            Button("Apagar de vez", role: .destructive) { for u in broken { try? FileManager.default.removeItem(at: u) }; broken = ProResUploader.broken(); DeviceStatus.shared.refresh() }
+            Button("Cancelar", role: .cancel) {}
+          }
+      }
     }
     .onAppear { ProResUploader.shared.wake() }
   }
