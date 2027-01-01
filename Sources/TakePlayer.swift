@@ -313,6 +313,7 @@ private final class LinkTarget: NSObject {
   private var gen = 0, closed = false, asleep = false
   private var seeking = false, next: (Double, Bool)?, wantFrame = false, askedAt = 0.0, dragging = false, resume = false, ended = false
   private var cursor = 0.0, autoplay = true
+  private var aim: Double?, tries = 0   // ponto exato pedido na última busca, e quantas vezes já repetiu
 
   func open(_ s: TakeSource, autoplay auto: Bool = true, raw r: Bool = false) async {
     guard source == nil, !closed else { return }
@@ -406,7 +407,7 @@ private final class LinkTarget: NSObject {
   private func drop() {
     bag.removeAll(); player.pause(); player.replaceCurrentItem(with: nil); output = nil
     server?.stop(); server = nil
-    seeking = false; next = nil; wantFrame = false; playing = false; ended = false; settle()
+    seeking = false; next = nil; aim = nil; wantFrame = false; playing = false; ended = false; settle()
   }
 
   // ---- comandos
@@ -466,9 +467,10 @@ private final class LinkTarget: NSObject {
   }
 
   // ---- posição e quadros
-  private func seek(_ t: Double, exact: Bool) {
+  private func seek(_ t: Double, exact: Bool, again: Bool = false) {
     let top = clock.length > 0 ? max(0, clock.length - 0.5 / info.fps) : t, to = min(max(0, t), max(0, top))
     cursor = to; if abs(clock.time - to) > 0.0005 { clock.time = to }
+    aim = exact ? to : nil; if !again { tries = 0 }
     guard !seeking else { next = (to, exact); return }   // um pedido por vez, sempre o último: arrastar não enfileira
     seeking = true; settle()
     let g = gen, tol = exact ? CMTime.zero : CMTime(seconds: 0.3, preferredTimescale: 600)
@@ -495,12 +497,22 @@ private final class LinkTarget: NSObject {
         if !seeking && !dragging {
           wantFrame = false
           let s = shown.isNumeric ? shown.seconds : at.seconds
+          if missed(s) { return }
+          aim = nil
           if s.isFinite, s >= 0 { cursor = s; if !playing || abs(s - clock.time) >= 0.1 { clock.time = s } }
         }
       }
     }
+    if wantFrame, !seeking, now - askedAt > 0.6, missed(nil) { return }
     if wantFrame, !seeking, now - askedAt > 3 { wantFrame = false }   // não veio: para de perguntar
     settle()
+  }
+  /// logo depois de abrir, a 1ª busca às vezes para num quadro do caminho (pediu 0,50 s, ficou em 0,33 s) ou não entrega nenhum: pede de novo
+  private func missed(_ shown: Double?) -> Bool {
+    guard let a = aim, !playing, !dragging, tries < 2 else { return false }
+    if let shown, !(shown.isFinite && abs(a - shown) > 1.5 / max(1, info.fps)) { return false }
+    tries += 1; seek(a, exact: true, again: true)
+    return true
   }
   private func control(_ s: AVPlayer.TimeControlStatus) {
     let w = s == .waitingToPlayAtSpecifiedRate; if w != waiting { waiting = w }

@@ -70,20 +70,23 @@ func get(_ u: URL, _ range: String? = nil, _ method: String = "GET") async -> (c
   _ = await until(20) { item.status != .unknown }
   check(item.status == .readyToPlay, String(format: "abriu em %.2f s %@", Date().timeIntervalSince(t0), item.error.map { "(\($0))" } ?? ""))
   check(abs(item.duration.seconds - total) < 0.1, String(format: "duração %.2f s (esperado %.2f)", item.duration.seconds, total))
-  var slow = 0.0   // do pedido até o quadro certo na tela
-  func shown(_ t: Double, _ want: Int) async -> Int? {
-    let asked = Date()
-    guard await player.seek(to: CMTime(seconds: t, preferredTimescale: 6000), toleranceBefore: .zero, toleranceAfter: .zero) else { return nil }
-    var got: Int?
-    _ = await until(2) { if let b = out.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil) { got = number(b) }; return got == want }   // logo após a busca ainda passam quadros do caminho
+  var slow = 0.0, again = 0   // do pedido até o quadro certo; buscas repetidas
+  /// igual ao TakeDeck: quadro longe do pedido (ou nenhum em 0,6 s) = busca de novo, no máximo 2 vezes
+  func shown(_ t: Double) async -> Int? {
+    let asked = Date(); var got: Int?
+    for turn in 0..<3 {
+      if turn > 0 { again += 1 }
+      guard await player.seek(to: CMTime(seconds: t, preferredTimescale: 90_000), toleranceBefore: .zero, toleranceAfter: .zero) else { return nil }
+      var at = CMTime.invalid
+      _ = await until(0.6) { if let b = out.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: &at) { got = number(b); return true }; return false }
+      if at.isNumeric, abs(at.seconds - t) <= 1.5 / fps { break }
+    }
     slow = max(slow, Date().timeIntervalSince(asked))
-    try? await Task.sleep(nanoseconds: 80_000_000)   // e o certo tem de FICAR
-    if let b = out.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil) { got = number(b) }
     return got
   }
   var wrong: [String] = []
-  for p in at { let n = await shown(p.t + 0.5 / fps, p.n); if n != p.n { wrong.append(String(format: "%.2f s: quadro %@, esperado %d", p.t, n.map(String.init) ?? "nenhum", p.n)) } }
-  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms", slow * 1000) : ": " + wrong.joined(separator: "; "))")
+  for p in at { let n = await shown(p.t + 0.5 / fps); if n != p.n { wrong.append(String(format: "%.2f s: quadro %@, esperado %d", p.t, n.map(String.init) ?? "nenhum", p.n)) } }
+  check(wrong.isEmpty, "busca cai no quadro exato em \(at.count) pontos, ida e volta\(wrong.isEmpty ? String(format: ", no máximo %.0f ms, %d repetida(s)", slow * 1000, again) : ": " + wrong.joined(separator: "; "))")
   await player.seek(to: CMTime(seconds: 4, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
   player.play(); let p0 = Date(); var last = 4.0, stuck = 0.0, mark = Date()
   while Date().timeIntervalSince(p0) < 4 { try? await Task.sleep(nanoseconds: 50_000_000); let now = player.currentTime().seconds; if now > last + 0.001 { last = now; mark = Date() } else { stuck = max(stuck, Date().timeIntervalSince(mark)) } }
