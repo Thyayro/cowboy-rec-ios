@@ -9,7 +9,7 @@ S = {}
 def zera():
     S.clear()
     S.update(sessions={}, takes={}, cids={}, n=0, hits=0, log=[], falha=0.0, fora=False, cheio=0, estraga=0, some=-1, incompleto=0, antigo=False,
-             corta=0, ruim='', proxy404=0, sempre=-1, lento=0, login=True, rnd=random.Random(7), simult=0, pico=0)
+             corta=0, ruim='', proxy404=0, sempre=-1, lento=0, demora=0, login=True, rnd=random.Random(7), simult=0, pico=0)
 
 
 zera()
@@ -76,6 +76,7 @@ class H(http.server.BaseHTTPRequestHandler):
         b = self.rfile.read(n) if n else b''
         if len(b) < n:
             return self.cai()
+        if S['demora'] and u.path == '/api/rec/chunk': time.sleep(S['demora'])   # rede com distância: os envios se sobrepõem de verdade
         if S['lento'] and u.path == '/api/rec/stop':   # a resposta do "terminou" demora
             time.sleep(S['lento'])
         with L:

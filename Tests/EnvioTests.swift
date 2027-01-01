@@ -243,7 +243,7 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
       check(await done(c, cid), "subiu depois do login"); await same(cid, d, "login")
     }),
     ("20 vários ao mesmo tempo", { root in
-      let c = phone(root), (cid, d) = record(c, 40, kb: 300); check(await done(c, cid, 30), "terminou"); await same(cid, d, "paralelo")
+      await ctl("_ctl", ["demora": 0.04]); let c = phone(root), (cid, d) = record(c, 40, kb: 300); check(await done(c, cid, 30), "terminou"); await same(cid, d, "paralelo")
       let p = (await ctl("_estado"))["pico"] as? Int ?? 0; check(p >= 3 && p <= 5, "pico de \(p) envios juntos (até a 0.15.0 era 1)")
     }),
     ("21 pausar, e apagar à mão", { root in
