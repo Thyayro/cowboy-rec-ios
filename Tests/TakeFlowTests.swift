@@ -69,7 +69,7 @@ func film(_ c: Shot, pace: Double = 2.5) -> Result {
     let tv = zero + Double(iv) / fps, arriveV = tv + c.late, arriveA = t + Double(n) / rate
     let now = min(arriveV, arriveA), d = (now - zero) / pace - Date().timeIntervalSince(t0); if d > 0 { Thread.sleep(forTimeInterval: d) }
     if !mounted, now >= rec + 0.12 {   // o gravador fica pronto pouco depois do toque
-      let h = Date(); cur = make(0); _ = cur!.prestart(); cur!.preload(ring.snapshot()); mounted = true
+      let h = Date(); cur = make(0); if c.pieces { _ = cur!.prestart() }; cur!.preload(ring.snapshot()); mounted = true
       t0 += Date().timeIntervalSince(h)   // no iPhone isto roda fora da fila dos quadros; aqui o relógio espera
     }
     if now >= stop, window.stopAt == nil { window.stop(at: stop) }
