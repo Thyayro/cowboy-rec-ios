@@ -170,6 +170,11 @@ func master(_ name: String, _ c: Shot) async {
     await stream("sem estabilização (quadro na hora)", Shot(late: 0.05, seconds: 3), maxMs: 1)
     await stream("1º quadro no meio de um bloco de som", Shot(late: 1.537, seconds: 2), maxMs: 1)
     await stream("tomada de 1 segundo", Shot(seconds: 1))
+    // codificador cheio por 30 ms a cada 0,3 s (o iPhone quente faz isso): o quadro espera na fila em vez de sumir
+    SegmentWriter.busy = { Date().timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.3) < 0.03 }
+    await stream("codificador engasgando", Shot())
+    await master("mestre com codificador engasgando", Shot(seconds: 5, pieces: true))
+    SegmentWriter.busy = nil
     await stream("blocos do microfone perdidos pelo caminho", Shot(lose: true))
     await stream("microfone fora do ar por 1,5 s no meio", Shot(seconds: 5, deaf: 1.6...3.1))
     await stream("microfone trocado no meio (44,1 kHz mono)", Shot(swap: 2), maxMs: 25)

@@ -1708,6 +1708,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   private func endTake() {   // fila dos quadros
     guard let writer else { return }
     self.writer = nil; tailGen += 1
+    writer.settle()
     let no = curTake, began = recStart != nil, tail = window.stopAt.map { max(0, clockNow - $0) } ?? 0
     let capD = began ? capDrop - capDropBase : 0, capL = began ? capLate - capLateBase : 0, capB = began ? capNoBuf - capNoBufBase : 0, pMax = pressureMax
     let report = camLog; camLog = nil
@@ -1762,7 +1763,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       d["pedacos"] = writer.segs; d["mb"] = writer.segBytes / 1_000_000; d["v"] = writer.vOK; d["a"] = writer.aOK; d["a_fora"] = writer.aSkip
       d["a_buracos"] = writer.aGapFills; d["a_buracos_s"] = String(format: "%.2f", writer.aGapSec); d["a_mudo"] = writer.aMuteFills
       d["a_convertido"] = writer.aReformat; d["a_repetido"] = writer.aOverlap; d["pre_rolo"] = writer.aPreRoll; d["som_sobra_ms"] = audioOver
-      d["cauda_ms"] = Int(tail * 1000); d["esperas"] = writer.waits; d["status"] = writer.statusCode
+      d["cauda_ms"] = Int(tail * 1000); d["esperas"] = writer.waits; d["fila_quadros"] = writer.heldMax; d["status"] = writer.statusCode
       Diag.step("stop-stream", d)
       self.publish {
         if self.takeNo == no { self.finishing = false; self.refreshMaster() }
@@ -1770,6 +1771,25 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       }
     }
     writer.finish(closed)
+  }
+  /// retrato do momento pro assistente da VPS (thread principal); a fila de envio entra depois, fora daqui
+  func liveState() -> [String: Any] {
+    let st = DeviceStatus.shared, a = meterModel.now, busy = recording || finishing
+    var d: [String: Any] = ["state": recording ? "recording" : finishing ? "finishing" : resumeWant != nil ? "interrupted" : ready ? "ready" : "closed"]
+    if busy, let c = takeCid { d["take"] = c }
+    d["elapsed"] = busy ? live.seconds : 0; d["drops"] = busy ? live.dropped : 0
+    d["fps"] = selectedProfile.fps; d["w"] = selectedProfile.width; d["h"] = selectedProfile.height
+    d["codec"] = (codec == "hvc1" ? "HEVC" : codec == "avc1" ? "H.264" : codec) + (logEnabled ? " Log" : hdrEnabled ? " HDR" : "")
+    d["heat"] = st.heat; d["pressure"] = pressureLevel; d["charging"] = st.charging; d["lowPower"] = st.lowPower
+    if st.battery >= 0 { d["bat"] = Double(st.battery) / 100 }
+    if st.freeGB > 0 { d["freeGB"] = (Double(st.freeGB) * 10).rounded() / 10 }
+    if live.minutesLeft >= 0 { d["minutesLeft"] = live.minutesLeft }
+    d["net"] = st.net == .none ? "none" : st.net == .wifi ? "wifi" : "cell"
+    let word: String
+    switch master { case .off: word = "desligado"; case .ready: word = "pronto"; case .noSpace: word = "sem espaço"; case .recording: word = "gravando"; case .stopped: word = "parou" }
+    d["prores"] = ["on": master.on, "state": word, "flavor": ProResPrefs.away == .hq ? "HQ" : ProResPrefs.away.label, "pendingGB": (ProResUploader.shared.pendingGB * 10).rounded() / 10] as [String: Any]
+    if ready || busy { d["audio"] = ["rms": Double(a.rms), "peak": Double(a.peak), "route": micName, "clips": a.clips] as [String: Any] }
+    return d
   }
   func close(_ completion: (@Sendable () -> Void)? = nil) {
     let gone = UIApplication.shared.applicationState == .background

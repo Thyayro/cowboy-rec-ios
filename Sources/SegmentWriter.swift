@@ -105,28 +105,44 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
     guard writer.status == .writing else { return }
     if !pendingAudio.isEmpty { drainAudio() }
     coverMute(until: pts)
-    if ready(video) {
-      var appended = false
-      if let ex = CowboyObjC.catching({ appended = self.video.append(sample) }) { error = ex; return }
-      if appended { vOK += 1; if firstVideoPTS == nil { firstVideoPTS = pts.seconds } else if let l = lastVideoPTS { frameStep = min(0.1, max(0, pts.seconds - l)) }; lastVideoPTS = pts.seconds } else { dropped += 1 }
-    } else { dropped += 1 }
+    flushHeld()
+    if held.count >= Self.maxHeld { waitRoom() }
+    guard held.count < Self.maxHeld else { dropped += 1; return }
+    if firstVideoPTS == nil { firstVideoPTS = pts.seconds }
+    if held.isEmpty, free { put(sample) } else { held.append(sample); heldMax = max(heldMax, held.count) }
   }
-  // 0.16.0 — codificador ocupado: espera curta (até 12 ms por quadro e 0,25 s por segundo de vídeo) antes de desistir do quadro.
-  // Em 20/11 o gravador recusou 483 quadros por estar cheio por alguns milissegundos.
-  private(set) var waits = 0
+  // 0.16.0 — CODIFICADOR OCUPADO: o quadro espera na fila (até 3) e entra na ordem assim que couber, sem segurar a câmera. Antes, cheio
+  // por alguns milissegundos = quadro perdido (20/11: 483). Só com a fila cheia há espera: até 12 ms por quadro e 0,25 s por segundo.
+  private var held: [CMSampleBuffer] = []
+  private static let maxHeld = 3
+  private(set) var waits = 0, heldMax = 0
   private var budget = 0.25, budgetAt: UInt64 = 0
-  private func ready(_ input: AVAssetWriterInput) -> Bool {
-    if input.isReadyForMoreMediaData { return true }
+  nonisolated(unsafe) static var busy: (() -> Bool)?   // só nos testes: finge codificador ocupado
+  private var free: Bool { video.isReadyForMoreMediaData && !(Self.busy?() ?? false) }
+  private func put(_ s: CMSampleBuffer) {
+    var ok = false
+    if let ex = CowboyObjC.catching({ ok = self.video.append(s) }) { error = ex; return }
+    guard ok else { dropped += 1; return }
+    let t = CMSampleBufferGetPresentationTimeStamp(s).seconds
+    vOK += 1; if let l = lastVideoPTS { frameStep = min(0.1, max(0, t - l)) }; lastVideoPTS = t
+  }
+  /// quadros na fila que já cabem
+  func flushHeld() { while !held.isEmpty, error == nil, writer.status == .writing, free { put(held.removeFirst()) } }
+  private func waitRoom() {
     let t0 = DispatchTime.now().uptimeNanoseconds
     if t0 &- budgetAt > 1_000_000_000 { budgetAt = t0; budget = 0.25 }
     let limit = min(0.012, budget); var spent = 0.0
-    while spent < limit, writer.status == .writing {
-      usleep(1000)
+    while spent < limit, held.count >= Self.maxHeld, error == nil, writer.status == .writing {
+      usleep(1000); flushHeld()
       spent = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9
-      if input.isReadyForMoreMediaData { break }
     }
     budget -= spent; waits += 1
-    return input.isReadyForMoreMediaData
+  }
+  /// fim da tomada ou do pedaço: os últimos quadros saem da fila (até 0,15 s de espera)
+  func settle() {
+    flushHeld(); var n = 0
+    while !held.isEmpty, n < 75, error == nil, writer.status == .writing { usleep(2000); flushHeld(); n += 1 }
+    dropped += held.count; held.removeAll()
   }
   // PRÉ-ROLO DE ÁUDIO (0.14.2) — as tomadas de 05/12 (0.14.1) chegaram com o init (pedaço 0) declarando SÓ o vídeo e o áudio
   // aparecendo do 2º fragmento em diante: ffmpeg/AVPlayer paravam no 1º segundo ("could not find corresponding trex id 2").
@@ -285,6 +301,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   }
   /// `sample` tem de ser cópia própria (copyAudio): pode ficar na fila sem segurar memória da câmera
   func appendAudio(_ sample: CMSampleBuffer) {
+    if !held.isEmpty { flushHeld() }
     guard error == nil, !audioDone, audio != nil, let sample = normalized(sample) else { return }
     if start == nil {
       guard writer.status == .unknown || writer.status == .writing else { return }
@@ -300,6 +317,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   /// fim do último quadro (microfone que morreu no meio deixava o som acabar antes da imagem)
   func finish(fillTo: Double? = nil, _ done: @escaping @Sendable (Bool) -> Void) {
     guard start != nil, writer.status == .writing else { if writer.status == .writing || writer.status == .unknown { _ = CowboyObjC.catching { self.writer.cancelWriting() } }; done(false); return }
+    settle()
     drainAudio()
     // resto do som que ainda não coube: espera até 0,15 s (a câmera já não depende desta fila pra esta tomada)
     var tries = 0

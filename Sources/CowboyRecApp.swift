@@ -163,7 +163,9 @@ struct RecorderView: View {
     .fullScreenCover(isPresented: $photoMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { PhotoCameraView { photoMode = false } }
     .fullScreenCover(isPresented: $scanMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { Scan3DView { scanMode = false } }
     .task {
+      Diag.live = { [weak camera] in camera?.liveState() ?? [:] }
       Diag.install(); Diag.step("open")
+      if UIApplication.shared.applicationState != .background { Diag.onScreen(true) }
       UIDevice.current.beginGeneratingDeviceOrientationNotifications()
       UIApplication.shared.isIdleTimerDisabled = true
       DeviceStatus.shared.start(); ProResUploader.shared.start()
@@ -195,6 +197,7 @@ struct RecorderView: View {
       updateIconAngle()
     }
     .onChange(of: phase) { _, value in
+      if value != .inactive { Diag.onScreen(value == .active) }
       if value == .background { camera.close(); CloudStream.shared.enterBackground(); ProResUploader.shared.handOff(); MotionHub.shared.stop() }
       if value == .active { CloudStream.shared.leaveBackground(); ProResUploader.shared.resumeFront() }   // 0.13.2: de volta à tela, o laço normal reassume (qualquer tela)
       if value == .active && portal == nil && !arPresentation && !photoMode && !scanMode { camera.start(); Task { await cloud.refresh() } }

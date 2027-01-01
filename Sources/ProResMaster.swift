@@ -124,7 +124,7 @@ final class ProResRecorder: @unchecked Sendable {
     if curStart == nil, w.firstVideoPTS != nil { curStart = pts }
     if let f = w.failed { stop("gravador ProRes: \(f)"); return }
     if let st = curStart, pts - st > 0.8 { prepareNext() }
-    if let p = prev, pts - p.boundary > 0.6 { closePrev(p) }
+    if let p = prev { p.w.flushHeld(); if pts - p.boundary > 0.6 { closePrev(p) } }
   }
   func appendAudio(_ s: CMSampleBuffer) {
     guard stopped == nil else { return }
