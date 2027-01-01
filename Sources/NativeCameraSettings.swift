@@ -73,7 +73,7 @@ struct NativeCameraSettings: View {
         Text("Toque na imagem para focar e medir a luz naquele ponto.").font(.caption2)
         Toggle("ISO / obturador manuais", isOn: Binding(get: { camera.manualExposure }, set: { camera.setExposure($0) })).disabled(!camera.ready || !camera.exposureAvailable)
         if camera.manualExposure {
-          Text("ISO \(Int(camera.iso)) · 1/\(Int(camera.shutter)) s").font(.caption).monospacedDigit()
+          Text(verbatim: "ISO \(Int(camera.iso)) · 1/\(Int(camera.shutter)) s").font(.caption).monospacedDigit()
           Slider(value: Binding(get: { max(camera.minISO, min(camera.maxISO, camera.iso)) }, set: { camera.setExposure(true, iso: $0) }), in: camera.minISO...max(camera.minISO + 1, camera.maxISO))
           Slider(value: Binding(get: { max(camera.minShutter, min(camera.maxShutter, camera.shutter)) }, set: { camera.setExposure(true, shutter: $0) }), in: camera.minShutter...max(camera.minShutter + 1, camera.maxShutter))
         } else {
@@ -82,7 +82,7 @@ struct NativeCameraSettings: View {
         }
         Toggle("Balanço de branco manual", isOn: Binding(get: { camera.manualWhiteBalance }, set: { camera.setWhiteBalance($0) })).disabled(!camera.ready || !camera.whiteBalanceAvailable)
         if camera.manualWhiteBalance {
-          Text("\(Int(camera.temperature)) K").font(.caption)
+          Text(verbatim: "\(Int(camera.temperature)) K").font(.caption)
           Slider(value: Binding(get: { max(2000, min(10000, camera.temperature)) }, set: { camera.setWhiteBalance(true, temperature: $0) }), in: 2000...10000)
         }
         Text(camera.status).font(.caption2)

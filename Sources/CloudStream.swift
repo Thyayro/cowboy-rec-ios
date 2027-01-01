@@ -970,11 +970,19 @@ final class CloudStream: ObservableObject, @unchecked Sendable {
     }
   }
   private func state(_ l: [Row]) -> (Health, String) {   // trava presa
-    let kept = l.filter { $0.phase == .kept }.count, wait = l.filter { $0.phase != .done && $0.phase != .kept && $0.phase != .recording }
-    let extra = kept > 0 ? " · \(kept) guardada\(kept > 1 ? "s" : "") no iPhone" : "", n = wait.count, many = "\(n) tomada\(n == 1 ? "" : "s")"
+    let kept = l.filter { $0.phase == .kept }.count, all = Self.pausedAll, rest = l.filter { $0.phase != .done && $0.phase != .kept && $0.phase != .recording }
+    let wait = all ? rest : rest.filter { $0.phase != .paused }, held = rest.count - wait.count   // pausada uma a uma não conta como subindo
+    var extra = ""
+    if held > 0 { extra += " · \(held) pausada\(held > 1 ? "s" : "")" }
+    if kept > 0 { extra += " · \(kept) guardada\(kept > 1 ? "s" : "") no iPhone" }
+    let n = wait.count, many = "\(n) tomada\(n == 1 ? "" : "s")"
     if l.contains(where: { $0.phase == .recording }) { return RecGate.holdsAll || n > 0 ? (.ok, "Gravando no iPhone: sobe ao parar") : (.ok, "Gravando direto na nuvem") }
-    guard n > 0 else { return kept > 0 ? (.error, "\(kept) gravaç\(kept > 1 ? "ões guardadas" : "ão guardada") no iPhone: veja em Tomadas") : (.idle, "Tudo na nuvem") }
-    if Self.pausedAll { return (.slow, "Envios pausados: \(many) no iPhone" + extra) }
+    guard n > 0 else {
+      if kept > 0 { return (.error, "\(kept) gravaç\(kept > 1 ? "ões guardadas" : "ão guardada") no iPhone: veja em Tomadas") }
+      if held > 0 { return (.slow, "\(held) tomada\(held > 1 ? "s pausadas" : " pausada") no iPhone") }
+      return (.idle, "Tudo na nuvem")
+    }
+    if all { return (.slow, "Envios pausados: \(many) no iPhone" + extra) }
     if needLogin { return (.error, "Entre na conta Cowboy: \(many) esperando no iPhone" + extra) }
     if DeviceStatus.shared.network == .none || netFails > 0 { return (.offline, "Sem internet: \(many) no iPhone, sobe sozinho quando voltar" + extra) }
     if Self.wifiOnly, DeviceStatus.shared.network == .cell { return (.slow, "Esperando o Wi-Fi: \(many) no iPhone" + extra) }

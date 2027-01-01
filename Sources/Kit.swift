@@ -66,7 +66,7 @@ struct KitBanner: View {
   var body: some View {
     HStack(spacing: 10) {
       Image(systemName: level.icon).font(.system(size: 16, weight: .bold)).foregroundStyle(level.color)
-      Text(text).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(3).minimumScaleFactor(0.85).frame(maxWidth: .infinity, alignment: .leading)
+      Text(text).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(3).minimumScaleFactor(0.85).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
       if let action { Button(action.title, action: action.run).font(.system(size: 13, weight: .bold)).foregroundStyle(Kit.gold).frame(minHeight: 44).buttonStyle(.plain) }
       Button(action: close) { Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7)).frame(width: 40, height: 44).contentShape(Rectangle()) }
         .buttonStyle(.plain).accessibilityLabel("Fechar aviso")

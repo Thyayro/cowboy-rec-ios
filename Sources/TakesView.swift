@@ -314,7 +314,7 @@ private struct TakeTags: View {
   var body: some View {
     HStack(spacing: 6) {
       if meta.good == true { Image(systemName: "star.fill").foregroundStyle(Kit.gold).accessibilityLabel("Tomada boa") }
-      if !place.isEmpty { Label(place, systemImage: "film").labelStyle(.titleAndIcon).foregroundStyle(.white.opacity(0.7)).lineLimit(1) }
+      if !place.isEmpty { HStack(spacing: 3) { Image(systemName: "film"); Text(verbatim: place).lineLimit(1) }.foregroundStyle(.white.opacity(0.7)) }
       if !(meta.note ?? "").isEmpty { Image(systemName: "text.bubble").foregroundStyle(.white.opacity(0.7)).accessibilityLabel("Tem anotação") }
     }.font(.system(size: 12, weight: .semibold))
   }
@@ -359,7 +359,7 @@ private struct PhoneCell: View, Equatable {
       HStack(spacing: 8) { Text(name).font(.system(size: 16, weight: .bold)).lineLimit(1); TakeTags(meta: row.meta) }
       Text(TakeText.facts(row.ms, row.bytes)).font(.system(size: 13, weight: .medium)).monospacedDigit().foregroundStyle(.white.opacity(0.65))
       HStack(spacing: 5) {
-        Image(systemName: look.icon); Text(look.text).lineLimit(1).minimumScaleFactor(0.8).monospacedDigit()
+        Image(systemName: look.icon); Text(look.text).lineLimit(2).monospacedDigit().layoutPriority(1)
         if row.first, row.phase == .sending || row.phase == .waiting { Image(systemName: "arrow.up.to.line").foregroundStyle(Kit.gold).accessibilityLabel("Sobe primeiro") }
       }.font(.system(size: 13, weight: .semibold)).foregroundStyle(look.color)
       if row.phase != .done, row.phase != .recording { TakeBar(part: part, color: row.phase == .sending ? Kit.gold : .white.opacity(0.5)) }
@@ -499,9 +499,13 @@ private struct PhonePane: View {
 
 // ------------------------------------------------------------------ aba "Na nuvem"
 private struct CloudCell: View {
-  let take: CloudTake, playable: Bool, waking: Bool
+  let take: CloudTake, playable: Bool, waking: Bool, offline: Bool
   let tap: () -> Void
-  private var status: String { waking ? "pedindo pra nuvem preparar" : playable && take.hls == nil ? "toca a cópia do iPhone" : take.status }
+  private var status: String {
+    if waking { return "pedindo pra nuvem preparar" }
+    if playable { return take.hls == nil || offline ? "toca a cópia do iPhone" : take.status }
+    return offline && (take.hls != nil || take.asleep) ? "precisa de internet" : take.status
+  }
   var body: some View {
     Button(action: tap) {
       HStack(spacing: 12) {
@@ -513,9 +517,9 @@ private struct CloudCell: View {
           if !status.isEmpty { Text(status).font(.system(size: 13, weight: .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.8)) }
           if take.preparing, take.pct > 0 { TakeBar(part: Double(min(100, take.pct)) / 100, color: Kit.gold) }
         }.frame(maxWidth: .infinity, alignment: .leading)
-        if take.asleep, !playable { Image(systemName: "arrow.clockwise").font(.system(size: 16, weight: .bold)).foregroundStyle(Kit.gold).frame(width: 40) }
+        if take.asleep, !playable, !offline { Image(systemName: "arrow.clockwise").font(.system(size: 16, weight: .bold)).foregroundStyle(Kit.gold).frame(width: 40) }
       }.contentShape(Rectangle())
-    }.buttonStyle(.plain).disabled(!playable && (!take.asleep || waking))
+    }.buttonStyle(.plain).disabled(!playable && (offline || !take.asleep || waking))
   }
 }
 private struct CloudPane: View {
@@ -572,7 +576,7 @@ private struct CloudPane: View {
     List {
       ForEach(shelf.groups) { g in
         ForEach(g.takes) { t in
-          CloudCell(take: t, playable: t.hls != nil || here[t.id] != nil, waking: waking == t.id) { tap(t) }
+          CloudCell(take: t, playable: here[t.id] != nil || t.hls != nil && device.net != .none, waking: waking == t.id, offline: device.net == .none) { tap(t) }
             .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)).listRowBackground(Color.clear).listRowSeparatorTint(.white.opacity(0.14))
         }
       }

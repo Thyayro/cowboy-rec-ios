@@ -248,7 +248,7 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
     }),
     ("21 pausar, e apagar à mão", { root in
       await ctl("_ctl", ["fora": true]); let c = phone(root), a = record(c, 4), b = record(c, 4); c.setPaused(a.cid, true); await ctl("_ctl", ["fora": false])
-      check(await done(c, b.cid), "a outra subiu"); check(c.list().first { $0.id == a.cid }?.phase == .paused, "a pausada esperou"); c.setPaused(a.cid, false); check(await done(c, a.cid), "voltou e terminou"); await same(a.cid, a.data, "pausada")
+      check(await done(c, b.cid), "a outra subiu"); check(c.list().first { $0.id == a.cid }?.phase == .paused, "a pausada esperou"); try? await Task.sleep(nanoseconds: 900_000_000); check(c.line.contains("pausada") && !c.line.contains("Subindo"), "a linha diz que está pausada, não subindo (\(c.line))"); c.setPaused(a.cid, false); check(await done(c, a.cid), "voltou e terminou"); await same(a.cid, a.data, "pausada")
       c.discard(a.cid); check(await until(3) { kept(root, a.cid) == 0 }, "apagada só quando mandou")
     }),
     ("22 tomada guardada nunca solta pedaço, nem com o iPhone cheio", { root in

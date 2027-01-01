@@ -312,7 +312,7 @@ struct CineRuler: View {
       RulerTicks(at: scale.stopsAt.map { scale.position($0) }, tall: 9).stroke(Color.white.opacity(0.45), lineWidth: 1)
       RulerTicks(at: labeled.map { scale.position($0) }, tall: 15).stroke(Color.white.opacity(0.8), lineWidth: 1.5)
       ForEach(labeled, id: \.self) { m in
-        Text("\(Int(m))").font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.65))
+        Text(verbatim: "\(Int(m))").font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.65))
           .position(x: size.width * CGFloat(scale.position(m)), y: size.height / 2 + 17)
       }
       Circle().fill(color).frame(width: 22, height: 22).shadow(color: .black.opacity(0.6), radius: 2).position(x: x, y: size.height / 2)
@@ -593,7 +593,7 @@ struct AssistPanel: View {
     .contentShape(Rectangle()).onTapGesture {}
   }
   private var note: String? {
-    if !state.why.isEmpty { return state.why }
+    if !state.why.isEmpty { return state.hot ? nil : state.why }   // quente: o aviso logo acima já diz
     guard state.assist != .off || state.histogramOn else { return nil }
     return state.source == .sdr ? "Sem Log, a medida é aproximada." : "O ponto de estouro é estimado pelo ISO. O vídeo gravado não muda."
   }

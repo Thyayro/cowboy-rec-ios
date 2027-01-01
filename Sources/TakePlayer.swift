@@ -529,9 +529,9 @@ private struct TakeTimes: View {
   var fine: Bool
   var body: some View {
     HStack {
-      Text(takeClockText(clock.time, fine: fine)).foregroundStyle(.white)
+      Text(takeClockText(fine ? clock.time : clock.time + 0.04, fine: fine)).foregroundStyle(.white)
       Spacer(minLength: 8)
-      Text(takeClockText(clock.length, fine: false)).foregroundStyle(.white.opacity(0.6))
+      Text(takeClockText(clock.length.rounded(), fine: false)).foregroundStyle(.white.opacity(0.6))
     }.font(.system(size: 13, weight: .semibold)).monospacedDigit()
   }
 }
@@ -711,7 +711,7 @@ struct TakePlayerView: View {
         TakeStepper(icon: "film", value: scene.isEmpty ? "–" : scene, label: "cena", angle: angle, minus: bump(-1), plus: bump(1)) { draft = scene; editScene = true }
         TakeStepper(icon: "number", value: meta.shot.map(String.init) ?? "–", label: "número da tomada", angle: angle,
                     minus: fewer, plus: { shot(1) }, tap: nil)
-      }
+      }.padding(.trailing, 8)   // alinha com os botões redondos de cima
       if let n = meta.note, !n.isEmpty { Text(n).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8) }
     }.padding(.horizontal, 10)
   }
