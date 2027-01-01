@@ -68,7 +68,6 @@ struct RecorderView: View {
   @State private var toast: String?
   @State private var iconAngle: Double = 0
   @State private var noisePanel = false
-  @State private var askSelfTest = false
   @State private var fxOpen = false
   @State private var discardKept: CloudStream.Kept?   // 0.11.11: apagar gravação guardada no iPhone só com confirmação
   @State private var controlsTop: CGFloat = .infinity   // topo dos controles de baixo (coordenada da tela)
@@ -141,7 +140,8 @@ struct RecorderView: View {
     }
     .tint(gold).preferredColorScheme(.dark).statusBarHidden(true).persistentSystemOverlays(.hidden)
     .fullScreenCover(item: $portal, onDismiss: {
-      Task { await cloud.refresh(); if let owner = cloud.email { camera.recoverSaved(owner: owner) }; camera.start() }
+      camera.start()   // a câmera volta na hora; a conta confere por fora (antes esperava a internet)
+      Task { await cloud.refresh(); if let owner = cloud.owner { camera.recoverSaved(owner: owner) } }
     }) { destination in
       VStack(spacing: 0) {
         HStack {
@@ -159,13 +159,6 @@ struct RecorderView: View {
     }
     .sheet(isPresented: $settings) { settingsSheet }
     .sheet(isPresented: $igOpen) { InstagramPanel(ig: ig, logWithoutBake: camera.logEnabled && !camera.bake709, recording: camera.recording) }
-    .alert("Calibrar o zoom (45 s)", isPresented: $askSelfTest) {
-      Button("Calibrar agora") { camera.runZoomCalibration() }
-      Button("Depois", role: .cancel) {}
-    } message: { Text("Apoie o celular PARADO num lugar iluminado, apontado pra algo com detalhes, e não toque. O app faz uns zooms sozinho, mede na imagem e só liga a correção do zoom se ela provar que a imagem para quieta.") }
-    .onChange(of: camera.ready) { _, ok in
-      if ok && !UserDefaults.standard.bool(forKey: "zoomcalib_075") { UserDefaults.standard.set(true, forKey: "zoomcalib_075"); DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { askSelfTest = true } }
-    }
     .fullScreenCover(isPresented: $arPresentation, onDismiss: { camera.start() }) { NativeARRecorderView() }
     .fullScreenCover(isPresented: $photoMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { PhotoCameraView { photoMode = false } }
     .fullScreenCover(isPresented: $scanMode, onDismiss: { camera.renderer.paused = false; camera.resumeFromPhoto() }) { Scan3DView { scanMode = false } }
@@ -173,9 +166,7 @@ struct RecorderView: View {
       Diag.install(); Diag.step("open")
       UIDevice.current.beginGeneratingDeviceOrientationNotifications()
       UIApplication.shared.isIdleTimerDisabled = true
-      CloudStream.shared.cookieProvider = { await MainActor.run { CowboyCloud.shared.credential } }
-      ProResUploader.shared.cookieProvider = { await MainActor.run { CowboyCloud.shared.credential } }
-      ProResUploader.shared.start()
+      DeviceStatus.shared.start(); ProResUploader.shared.start()
       camera.spaceMeta = { [tools, camera] in tools.meta(zoom: camera.zoom, fov: camera.fieldOfView) }
       camera.onStreamTake = { cid in Task { @MainActor in IGModule.shared.recordingFinished(cid: cid) } }
       camera.onLiveStarted = { Task { @MainActor in IGModule.shared.liveStarted() } }
@@ -190,18 +181,23 @@ struct RecorderView: View {
       updateAngle()
       updateIconAngle()
       // conta lembrada: a câmera liga na hora, sem esperar a rede (sem internet a gravação vai pro iPhone)
-      let started = cloud.email != nil
-      if started { camera.start() }
+      // (o iOS também abre o app escondido, só pra entregar envios: aí a câmera não liga)
+      let started = cloud.owner != nil
+      if started, UIApplication.shared.applicationState != .background { camera.start() }
       await cloud.refresh()
-      if let owner = cloud.email { camera.recoverSaved(owner: owner); CloudStream.shared.resume(owner: owner); if !started { camera.start() } } else { open(.account) }
+      if let owner = cloud.owner {
+        camera.recoverSaved(owner: owner)
+        if cloud.offline || cloud.email == nil { CloudStream.shared.resume(owner: owner) }   // sem internet ou sem login: a fila aparece do mesmo jeito
+        if !started { camera.start() }
+      } else { open(.account) }
     }
     .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
       updateIconAngle()
     }
     .onChange(of: phase) { _, value in
       if value == .background { camera.close(); CloudStream.shared.enterBackground(); ProResUploader.shared.handOff(); MotionHub.shared.stop() }
-      if value == .active { CloudStream.shared.leaveBackground() }   // 0.13.2: de volta à tela, o laço normal reassume (qualquer tela)
-      if value == .active && portal == nil && !arPresentation && !photoMode && !scanMode { camera.start(); Task { await cloud.refresh(); CloudStream.shared.kick(); ProResUploader.shared.wake() } }
+      if value == .active { CloudStream.shared.leaveBackground(); ProResUploader.shared.resumeFront() }   // 0.13.2: de volta à tela, o laço normal reassume (qualquer tela)
+      if value == .active && portal == nil && !arPresentation && !photoMode && !scanMode { camera.start(); Task { await cloud.refresh() } }
     }
   }
 
@@ -256,7 +252,7 @@ struct RecorderView: View {
           }.foregroundStyle(.white).padding(.horizontal, 10).padding(.vertical, 6).background(.white.opacity(0.12), in: Capsule())
         }.disabled(camera.recording)
         Spacer()
-        Text(timeText).font(.system(size: 16, weight: .semibold, design: .monospaced)).foregroundStyle(.white).rotationEffect(.degrees(abs(iconAngle) == 90 ? 0 : iconAngle))
+        LiveClock(live: camera.live).font(.system(size: 16, weight: .semibold, design: .monospaced)).foregroundStyle(.white).rotationEffect(.degrees(abs(iconAngle) == 90 ? 0 : iconAngle))
           .padding(.horizontal, 10).padding(.vertical, 4).background(camera.recording ? rec : .white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         Spacer()
         if camera.torchAvailable {
@@ -272,7 +268,7 @@ struct RecorderView: View {
         }
         Button { settings = true } label: { Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .semibold)).frame(width: 34, height: 34).background(.white.opacity(0.12), in: Circle()).foregroundStyle(.white).frame(width: 46, height: 46).contentShape(Rectangle()) }.buttonStyle(.plain).disabled(camera.recording).accessibilityLabel("Ajustes")
       }
-      AudioMeter(levels: camera.audioLevels, holds: camera.audioPeakHold, clip: camera.audioClip, noiseOn: camera.noiseLevel != .off) { withAnimation(.easeOut(duration: 0.15)) { noisePanel.toggle() } }
+      LiveMeter(model: camera.meterModel, noiseOn: camera.noiseLevel != .off) { withAnimation(.easeOut(duration: 0.15)) { noisePanel.toggle() } }
       if noisePanel {
         HStack(spacing: 6) {
           Text("Redutor de ruído").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
@@ -294,12 +290,7 @@ struct RecorderView: View {
     if !LookPreset.named(camera.lookID).neutral { parts.append("look \(LookPreset.named(camera.lookID).label)") }
     parts.append(camera.recording ? (stream.line.isEmpty ? (cloud.offline ? "sem internet — gravando no iPhone" : "gravando direto na nuvem") : stream.line) : (cloud.offline ? "sem internet — grava no iPhone" : "grava direto na nuvem"))
     if camera.bake709 && (camera.logEnabled || camera.hdrEnabled || !LookPreset.named(camera.lookID).neutral) { parts.append("arquivo Rec.709 + look") }
-    if camera.droppedFrames > 0 { parts.append("\(camera.droppedFrames) quadros perdidos") }
     return parts.joined(separator: " · ")
-  }
-  private var timeText: String {
-    let s = Int(camera.elapsed), h = s / 3600, m = (s / 60) % 60, x = s % 60
-    return h > 0 ? String(format: "%d:%02d:%02d", h, m, x) : String(format: "%02d:%02d", m, x)
   }
   private var healthColor: Color {
     switch stream.health {
@@ -546,7 +537,7 @@ struct RecorderView: View {
         }
         .frame(width: camera.recording ? 220 : 150, height: 100).contentShape(Rectangle())
         .animation(.spring(response: 0.25, dampingFraction: 0.8), value: camera.recording)
-      }.buttonStyle(.plain).disabled(!camera.ready || camera.finishing).accessibilityLabel(camera.recording ? "Parar gravação" : "Gravar")
+      }.buttonStyle(.plain).disabled(!camera.ready).accessibilityLabel(camera.recording ? "Parar gravação" : "Gravar")
       Spacer(minLength: 0)
       Button { camera.flip() } label: {
         Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 20, weight: .semibold)).frame(width: 50, height: 50)
@@ -585,7 +576,6 @@ struct RecorderView: View {
               }
             }
           }
-          Button("Calibrar o zoom (45 s, celular parado)") { settings = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { camera.runZoomCalibration() } }.disabled(camera.recording)
         }
         Section("Conta e biblioteca") {
           Text(cloud.email ?? "Você ainda não entrou na conta")
@@ -616,7 +606,7 @@ struct RecorderView: View {
   // ---------------------------------------------------------------- ações
   private func shutter() {
     if camera.recording { UIImpactFeedbackGenerator(style: .medium).impactOccurred(); camera.stopRecording(); return }
-    guard let owner = cloud.email else { open(.account); return }
+    guard let owner = cloud.owner else { open(.account); return }
     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     withAnimation(.easeOut(duration: 0.15)) { panel = nil }
     camera.record(owner: owner, aspect: tools.aspect, look: LookPreset.named(camera.lookID))
@@ -642,6 +632,15 @@ struct RecorderView: View {
     if angle != interfaceAngle { interfaceAngle = angle }
     camera.setPreviewAngle(angle)
   }
+}
+
+/// só estes dois pedaços da tela se refazem a cada leitura (antes o medidor refazia a tela inteira ~16× por segundo)
+struct LiveClock: View { @ObservedObject var live: CameraLive; var body: some View { Text(live.clock) } }
+struct LiveMeter: View {
+  @ObservedObject var model: AudioMeterModel
+  var noiseOn = false
+  var onMic: () -> Void = {}
+  var body: some View { AudioMeter(levels: model.levels, holds: model.holds, clip: model.clip, noiseOn: noiseOn, onMic: onMic) }
 }
 
 // Medidor de áudio: uma barra por canal, verde até -12 dB, amarelo até -6, vermelho acima; traço = pico dos últimos 1,5 s;

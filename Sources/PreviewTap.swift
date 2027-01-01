@@ -14,7 +14,7 @@ final class PreviewTap: @unchecked Sendable {
   private(set) var active = false
   private var start = 0.0, lastMove = 0.0, skip = false
   private var frames: [Frame] = []
-  private var clipsLeft = 3
+  private var clipsLeft = 0   // 0.16.0: desligado de fábrica (lia a GPU na thread da tela nos 3 primeiros zooms de cada abertura)
   var allowed: () -> Bool = { false }
   // de volta pra tela = mais 3 trechos (o app fica dias aberto no fundo: os 3 da abertura acabavam de madrugada)
   func refill() { DispatchQueue.main.async { if !self.active { self.clipsLeft = 3 } } }

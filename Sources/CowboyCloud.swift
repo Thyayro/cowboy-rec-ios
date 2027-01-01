@@ -18,8 +18,10 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
   // 0.11.8: a conta confirmada fica lembrada no aparelho. Sem internet o /api/me falha e antes isso zerava o email:
   // o app abria o login (que não carrega offline) e o botão de gravar não gravava. Agora só sai da conta quando o
   // SERVIDOR diz que o login acabou; falha de rede mantém a conta e a gravação vai pro armazenamento do iPhone.
-  private static let ownerKey = "cowboyOwnerEmail"
+  private static let ownerKey = "cowboyOwnerEmail", lastKey = "cowboyUltimaConta"
   var email: String? = UserDefaults.standard.string(forKey: CowboyCloud.ownerKey)
+  /// de quem é a gravação: a conta aberta ou, com o login vencido, a última. O botão vermelho grava SEMPRE; o envio é que espera o login
+  var owner: String? { email ?? UserDefaults.standard.string(forKey: Self.lastKey) }
   var offline = false
   var status = "Entre na conta Cowboy antes de gravar"
   // a rede voltou com o app aberto: reconfirma a conta e solta a fila guardada no iPhone
@@ -37,6 +39,8 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
   }
   private var cookie = ""
   var credential: String? { cookie.isEmpty ? nil : cookie }
+  /// conta pra enviar agora (o iOS pode ter aberto o app escondido, sem passar pela tela: aí lê o login guardado)
+  func cookieNow() async -> String? { if cookie.isEmpty { cookie = await Self.readCookie() }; return credential }
   private var busy = false
   private var queueRevision = 0
   private let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CowboyNativePending")
@@ -70,10 +74,10 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
       let me = try await request("/api/me", cookie: cookie, timeout: 10)
       guard let owner = me["email"] as? String, !owner.isEmpty else { throw CloudError.auth("Faça login no Cowboy") }
       email = owner; offline = false
-      UserDefaults.standard.set(owner, forKey: Self.ownerKey)
+      UserDefaults.standard.set(owner, forKey: Self.ownerKey); UserDefaults.standard.set(owner, forKey: Self.lastKey)
       status = "Conta: \(owner)"
       CloudStream.shared.resume(owner: owner)
-      await resume()
+      Task { await resume() }   // vídeos do modo antigo sobem por fora: antes a câmera esperava isso acabar pra voltar
     } catch CloudError.auth(let text) { forget(); status = text }
     catch {
       // sem internet / servidor fora: continua na conta lembrada, grava no iPhone e sobe quando a rede voltar
@@ -143,6 +147,7 @@ final class CowboyNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
         let handle = try FileHandle(forReadingFrom: video)
         defer { try? handle.close() }
         while next < count {
+          while RecGate.recording { try await Task.sleep(nanoseconds: 2_000_000_000) }   // gravando, nada disputa com a câmera
           status = "Enviando vídeo: \(next + 1)/\(count)"
           try handle.seek(toOffset: UInt64(next * chunkSize))
           guard let data = try handle.read(upToCount: chunkSize), !data.isEmpty else { throw CloudError.message("Não foi possível ler o vídeo") }

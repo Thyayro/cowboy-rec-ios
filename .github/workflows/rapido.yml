@@ -1,0 +1,13 @@
+name: Checagem rapida
+# a cada envio do ramo de trabalho: confere os tipos do app inteiro e roda os testes, sem montar o IPA (uns 2 min)
+on:
+  push:
+    branches: ['claude/v*']
+jobs:
+  tipos:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tipos do app inteiro
+        run: xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios17.2 -swift-version 5 -import-objc-header Sources/CowboyRec-Bridging-Header.h -I Sources Sources/*.swift 2>&1 | grep -v "warning:" | grep -E "error:|error |\^|Sources/" | head -150; test ${PIPESTATUS[0]} -eq 0

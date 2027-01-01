@@ -1,16 +1,22 @@
 import Foundation
 import UIKit
 
-// ENVIO EM 2º PLANO (0.13.2, 18/11): até a 0.13.1 a fila só andava com o app aberto na tela — bloqueou o iPhone ou trocou de
-// app, parava (medido: 21 pedaços em 7 min com o app indo e voltando; aberto, 18 pedaços em 32 s). Agora, ao sair do app,
-// cada pedaço que está no disco vira uma tarefa de upload do sistema (URLSession em 2º plano): o iOS sobe sozinho, com o
-// iPhone bloqueado e até com o app fechado. O servidor (rec.js 0.13.2) aceita pedaço fora de ordem e emenda na vez.
-// O pedaço só sai do iPhone com recibo (held = guardado no servidor, ou next acima dele).
+// ENVIO COM O APP FORA DA TELA (0.13.2, 18/11): ao sair do app, cada pedaço vira uma tarefa de upload do sistema (URLSession em 2º plano):
+// o iOS sobe sozinho, com o iPhone bloqueado e até com o app fechado. O servidor aceita pedaço fora de ordem e emenda na vez.
+//
+// 0.16.0:
+//  - UM DONO POR PEDAÇO (claims): o app na tela e o iOS mandavam o mesmo pedaço ao mesmo tempo (visto em 01/01: o pedaço 0 subiu 2× e o
+//    mestre de ~190 MB começou por dois caminhos no mesmo segundo). Agora quem pega o pedaço avisa, e o outro pula.
+//  - De volta à tela, o que o iOS já está mandando continua com ele; o que só esperava a vez volta pro app, que sobe bem mais rápido.
+//  - CAMPAINHA: saiu do app sem internet = um pedido mínimo fica com o iOS, que espera a rede voltar e acorda o app pra entregar a fila.
 final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   static let shared = BGUpload()
   static let identifier = "com.cowboy.rec.envio-2o-plano"
   private let lock = NSLock()
   private var bodies: [Int: Data] = [:]
+  private var claims: [String: Int] = [:]   // de quem é cada pedaço: -1 = o app, na tela; senão, o número da tarefa no iOS
+  private var seen: [Int: Int64] = [:]      // bytes de cada tarefa na última olhada
+  private var ready = false, watching = false
   var finishEvents: (() -> Void)?
 
   lazy var session: URLSession = {
@@ -23,26 +29,83 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     c.httpMaximumConnectionsPerHost = 4
     return URLSession(configuration: c, delegate: self, delegateQueue: nil)
   }()
-
   func wake() { _ = session }
 
-  /// sobe um pedaço do disco: descrição "cid|seq" pra saber de quem é quando o iOS devolver o resultado
-  func upload(file: URL, take: String, cid: String, seq: Int, durationMs: Int, cookie: String) {
-    var r = URLRequest(url: URL(string: "/api/rec/chunk?take=\(take)&seq=\(seq)&dur=\(durationMs)", relativeTo: CloudStream.origin)!.absoluteURL)
-    r.httpMethod = "PUT"
-    r.setValue(cookie, forHTTPHeaderField: "Cookie")
-    r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-    let task = session.uploadTask(with: r, fromFile: file)
-    task.taskDescription = Self.pack("\(cid)|\(seq)", file: file, tries: 0)
-    task.priority = URLSessionTask.highPriority   // gravação de sempre (galeria) passa na frente do mestre ProRes
-    task.resume()
+  // ---- de quem é o pedaço
+  /// "prores|cid|seq|sha|destino" → o pedaço; o resto ("cid|seq", "side|cid|tipo", "stop|cid", "parte|cid|seq|inicio") é a própria descrição
+  static func key(_ desc: String) -> String { desc.hasPrefix("prores|") ? desc.split(separator: "|").prefix(3).joined(separator: "|") : desc }
+  /// o app, na tela, quer mandar este pedaço. false = já tem dono
+  func claim(_ key: String) -> Bool { lock.lock(); defer { lock.unlock() }; if claims[key] != nil { return false }; claims[key] = -1; return true }
+  func release(_ key: String) { lock.lock(); if claims[key] == -1 { claims[key] = nil }; lock.unlock() }
+  func busy(_ key: String) -> Bool { lock.lock(); defer { lock.unlock() }; return claims[key] != nil }
+  /// alguma tarefa do iOS cuja descrição começa assim?
+  func busy(prefix p: String) -> Bool { lock.lock(); defer { lock.unlock() }; return claims.keys.contains { $0.hasPrefix(p) } }
+  /// já sabe o que o iOS está subindo? Antes disso o app não manda nada (o mesmo pedaço ia duas vezes)
+  var settled: Bool { lock.lock(); defer { lock.unlock() }; return ready }
+
+  /// abertura do app. `hidden` = o iOS abriu o app escondido, só pra entregar resultados: aí tudo continua com ele
+  func settle(_ done: @escaping @Sendable (_ hidden: Bool) -> Void) {
+    DispatchQueue.main.async {
+      let hidden = UIApplication.shared.applicationState == .background
+      self.sort(keepAll: hidden) { done(hidden) }
+    }
   }
-  /// 0.13.4: pedido pronto (mestre ProRes: PC de casa ou VPS); descrição começa com "prores|"
+  func takeOver(_ done: @escaping @Sendable () -> Void) { sort(keepAll: false, done) }
+  private func sort(keepAll: Bool, _ done: @escaping @Sendable () -> Void) {
+    session.getAllTasks { tasks in
+      var mine: [String: Int] = [:], now: [Int: Int64] = [:]
+      self.lock.lock(); let before = self.seen; self.lock.unlock()
+      for t in tasks where t.state == .running || t.state == .suspended {
+        guard let raw = t.taskDescription else { t.cancel(); continue }
+        let sent = t.countOfBytesSent
+        // andando de verdade desde a última olhada? fica com o iOS
+        if keepAll || sent > before[t.taskIdentifier] ?? 0 { mine[Self.key(Self.unpack(raw).desc)] = t.taskIdentifier; now[t.taskIdentifier] = sent } else { t.cancel() }
+      }
+      self.lock.lock()
+      self.claims = self.claims.filter { $0.value < 0 }.merging(mine) { a, _ in a }
+      self.seen = keepAll ? [:] : now; self.ready = true
+      let again = !keepAll && !mine.isEmpty && !self.watching
+      if again { self.watching = true }
+      self.lock.unlock()
+      done(); ProResUploader.shared.kick()
+      // o que ficou com o iOS é olhado de novo: parou de andar, volta pro app
+      if again {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
+          self.lock.lock(); self.watching = false; self.lock.unlock()
+          if CloudStream.shared.onScreen { self.sort(keepAll: false) { CloudStream.shared.kick() } }
+        }
+      }
+    }
+  }
+  /// começou a gravar: rádio, memória e calor são da câmera. O que estava subindo volta pra fila inteiro
+  func hush() { session.getAllTasks { $0.forEach { $0.cancel() } } }
+
+  // ---- entrega ao iOS
   func upload(request r: URLRequest, file: URL, desc: String, low: Bool) {
+    start(r, file, desc, tries: 0, priority: low ? URLSessionTask.lowPriority : URLSessionTask.highPriority, wait: 0)   // a gravação de sempre passa na frente do mestre
+  }
+  @discardableResult private func start(_ r: URLRequest, _ file: URL, _ desc: String, tries: Int, priority: Float, wait: Double) -> Bool {
+    guard FileManager.default.fileExists(atPath: file.path) else { return false }   // sem o arquivo, uploadTask derruba o app
     let task = session.uploadTask(with: r, fromFile: file)
-    task.taskDescription = Self.pack(desc, file: file, tries: 0)
-    task.priority = low ? URLSessionTask.lowPriority : URLSessionTask.defaultPriority
+    task.taskDescription = Self.pack(desc, file: file, tries: tries)
+    task.priority = priority
+    if wait > 0 { task.earliestBeginDate = Date().addingTimeInterval(wait) }
+    lock.lock()
+    let taken = claims[Self.key(desc)] == -1 || (tries == 0 && claims[Self.key(desc)] != nil)
+    if !taken { claims[Self.key(desc)] = task.taskIdentifier }
+    lock.unlock()
+    if taken { task.cancel(); return false }
     task.resume()
+    return true
+  }
+  func bell(cookie: String) {
+    guard !busy("sino") else { return }
+    let f = FileManager.default.temporaryDirectory.appendingPathComponent("sino.json")
+    guard (try? Data("{\"step\":\"ios-rede-voltou\"}".utf8).write(to: f)) != nil else { return }
+    var r = URLRequest(url: URL(string: "/api/rec-diag", relativeTo: CloudStream.origin)!.absoluteURL)
+    r.httpMethod = "POST"; r.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+    r.allowsCellularAccess = !CloudStream.wifiOnly
+    upload(request: r, file: f, desc: "sino", low: false)
   }
 
   // 0.14.3 (10/12): a descrição leva também o arquivo e a tentativa ("cid|seq\tcaminho\tn"), pra o pedaço que FALHOU
@@ -55,57 +118,58 @@ final class BGUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   }
   static let maxTries = 30
 
-  func pending(_ done: @escaping @Sendable (Set<String>) -> Void) {
-    session.getAllTasks { tasks in done(Set(tasks.filter { $0.state == .running || $0.state == .suspended }.compactMap { $0.taskDescription.map { Self.unpack($0).desc } })) }
-  }
-
-  func cancelAll(_ done: @escaping @Sendable (Int) -> Void) {
-    session.getAllTasks { tasks in tasks.forEach { $0.cancel() }; done(tasks.count) }
-  }
-
-  /// falha transitória (rede caiu, 4G trocou de antena, servidor/proxy 5xx, 429) → mesma requisição, mesmo arquivo, com espera
-  /// crescente (15 s, 30 s… até 10 min). Cancelamento NÃO volta: é o app voltando pra tela (o laço normal assume) ou o
-  /// usuário fechando o app no seletor (o iOS cancela tudo por regra; a retomada na abertura sobe o que faltou).
+  /// falha passageira (rede caiu, 4G trocou de antena, servidor/proxy 5xx, 429, pedaço estragado no caminho) → mesma requisição, mesmo
+  /// arquivo, com espera crescente (15 s, 30 s… até 10 min). Cancelamento NÃO volta: é o app voltando pra tela ou começando a gravar, ou o
+  /// usuário fechando o app no seletor (o iOS cancela tudo por regra; a abertura seguinte sobe o que faltou).
   private func retryIfTransient(_ task: URLSessionTask, error: Error?, code: Int) -> Bool {
     if let e = error as? URLError, e.code == .cancelled { return false }
-    let transient = error != nil || code == 0 || code == 408 || code == 429 || (500..<600).contains(code)
-    guard transient, let raw = task.taskDescription, let req = task.originalRequest else { return false }
-    let u = Self.unpack(raw)
-    guard let file = u.file, u.tries < Self.maxTries, FileManager.default.fileExists(atPath: file.path) else { return false }
-    let again = session.uploadTask(with: req, fromFile: file)
-    again.taskDescription = Self.pack(u.desc, file: file, tries: u.tries + 1)
-    again.priority = task.priority
-    again.earliestBeginDate = Date().addingTimeInterval(min(600, 15 * pow(2, Double(min(u.tries, 6)))))
-    again.resume()
-    if u.tries == 0 || u.tries % 5 == 4 { Diag.step("envio-2o-plano-repete", ["desc": u.desc, "tentativa": u.tries + 1, "codigo": code, "erro": error.map { "\($0)" } ?? ""]) }
+    guard let raw = task.taskDescription, let req = task.originalRequest else { return false }
+    let u = Self.unpack(raw), passing = error != nil || code == 0 || code == 408 || code == 429 || (500..<600).contains(code) || (code == 422 && u.tries < 3)
+    guard passing, let file = u.file, u.tries < Self.maxTries else { return false }
+    guard start(req, file, u.desc, tries: u.tries + 1, priority: task.priority, wait: min(600, 15 * pow(2, Double(min(u.tries, 6))))) else { return false }
+    if u.tries == 0 || u.tries % 5 == 4 { Diag.step("envio-2o-plano-repete", ["desc": u.desc, "tentativa": u.tries + 1, "codigo": code, "erro": error.map { "\($0.localizedDescription)" } ?? ""]) }
     return true
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     lock.lock(); bodies[dataTask.taskIdentifier, default: Data()].append(data); lock.unlock()
   }
-
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    lock.lock(); let body = bodies.removeValue(forKey: task.taskIdentifier); lock.unlock()
+    let id = task.taskIdentifier
+    lock.lock(); let body = bodies.removeValue(forKey: id); seen[id] = nil; lock.unlock()
     guard let raw = task.taskDescription else { return }
-    let desc = Self.unpack(raw).desc
-    let code = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-    if !(200..<300).contains(code) || error != nil, retryIfTransient(task, error: error, code: code) { return }
+    let desc = Self.unpack(raw).desc, code = error == nil ? (task.response as? HTTPURLResponse)?.statusCode ?? 0 : 0
+    // na tela, quem repete é o app (na hora); fora dela, o iOS
+    if !(200..<300).contains(code), !CloudStream.shared.onScreen, retryIfTransient(task, error: error, code: code) { return }
+    lock.lock(); if claims[Self.key(desc)] == id { claims[Self.key(desc)] = nil }; lock.unlock()
     let json = body.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
-    if desc.hasPrefix("prores|") { ProResUploader.shared.bgDone(desc: desc, code: error == nil ? code : 0, json: json); return }
-    if desc.hasPrefix("side|") || desc.hasPrefix("stop|") { CloudStream.shared.bgMetaDone(desc: desc, code: error == nil ? code : 0, json: json); return }
+    if desc == "sino" { if (200..<300).contains(code) { Self.relay {} }; return }
+    if desc.hasPrefix("prores|") || desc.hasPrefix("parte|") { ProResUploader.shared.bgDone(desc: desc, code: code, json: json); return }
+    if desc.hasPrefix("side|") || desc.hasPrefix("stop|") { CloudStream.shared.bgMetaDone(desc: desc, code: code, json: json); return }
     let parts = desc.split(separator: "|")
     guard parts.count == 2, let seq = Int(parts[1]) else { return }
-    CloudStream.shared.bgDone(cid: String(parts[0]), seq: seq, code: error == nil ? code : 0, json: json)
+    CloudStream.shared.bgDone(cid: String(parts[0]), seq: seq, code: code, json: json)
   }
-
+  /// o iOS acordou o app escondido: aproveita os segundos que ele dá pra entregar o que ainda falta (inclusive a próxima leva do mestre)
+  private static func relay(_ done: @escaping @Sendable () -> Void) {
+    Task.detached(priority: .userInitiated) {
+      let work = Task { await CloudStream.shared.relay(); await ProResUploader.shared.relay() }
+      let limit = Task { try? await Task.sleep(nanoseconds: 20_000_000_000); work.cancel() }
+      await work.value; limit.cancel(); done()
+    }
+  }
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-    DispatchQueue.main.async { self.finishEvents?(); self.finishEvents = nil }
+    Self.relay { DispatchQueue.main.async { self.finishEvents?(); self.finishEvents = nil } }
   }
 }
 
 final class CowboyAppDelegate: NSObject, UIApplicationDelegate {
   func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+    // aqui, e não na tela: quando o iOS abre o app escondido a tela pode nem existir, e o envio precisa da conta do mesmo jeito
+    CloudStream.shared.cookieProvider = { await CowboyCloud.shared.cookieNow() }
+    CloudStream.shared.ownerProvider = { await MainActor.run { CowboyCloud.shared.owner } }
+    ProResUploader.shared.cookieProvider = { await CowboyCloud.shared.cookieNow() }
+    DeviceStatus.shared.start()
     BGUpload.shared.wake()   // recria a sessão de 2º plano: resultados que chegaram com o app fechado são entregues aqui
     return true
   }

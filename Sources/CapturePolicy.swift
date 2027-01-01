@@ -66,6 +66,20 @@ struct NativeCaptureMetadata: Codable, Sendable {
   var settings: [String:Any] { ["width":width,"height":height,"frameRate":frameRate,"hdr":hdr,"codec":codec,"lens":lens,"native_stabilization":stabilization,"capture_mode":captureMode ?? "avfoundation","color_profile":colorProfile ?? (hdr ? "hlg" : "rec709")] }
 }
 
+/// 0.16.0 — TAXA AUTOMÁTICA do arquivo de sempre (HEVC). Até a 0.15.0 eram 30 Mb/s fixos no 4K30 em Log (medido: 19 Mb/s no arquivo),
+/// com ou sem o mestre. Agora: com o mestre ProRes gravando, 40 Mb/s (cópia pra galeria e pro envio); sem o mestre ele É o material
+/// bom, então 70 Mb/s. Com o iPhone quase cheio desce pra caber ao menos 15 min, nunca abaixo do que era.
+enum BitratePolicy {
+  static let reserve: Int64 = 800_000_000
+  static func auto(width: Int, height: Int, fps: Double, master: Bool, freeBytes: Int64) -> Int {
+    let px = Double(width * height) * fps
+    let want = min(100e6, max(8e6, px * (master ? 0.16 : 0.28))), floor = min(30e6, max(6e6, px * 0.12))
+    let fits = Double(max(0, freeBytes - reserve)) * 8 / (15 * 60)
+    return Int(min(want, max(floor, fits)).rounded())
+  }
+  static func minutes(freeBytes: Int64, bitrate: Int) -> Int { max(0, Int(Double(max(0, freeBytes - reserve)) * 8 / Double(max(1_000_000, bitrate)) / 60)) }
+}
+
 // PRORES LOG EXTRA (0.13.0, pedido do operador 17/11): chave em Ajustes, LIGADA por padrão, que grava um mestre ProRes
 // JUNTO da gravação de sempre (não muda formato, codec, Rec.709, taxa nem o envio ao vivo). Sem SSD no celular: o mestre
 // sai em pedaços de 2 s — em casa direto pro PC pelo Wi-Fi (422 LT), fora pra VPS (422 HQ, o máximo) — e cada pedaço só

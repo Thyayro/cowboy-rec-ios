@@ -7,227 +7,15 @@ import UIKit
 import UniformTypeIdentifiers
 import VideoToolbox
 
-// Gravador: (1) NUVEM — AVAssetWriter no perfil HLS fMP4 entrega init + um fragmento por segundo em memória, cada um vai
-// direto pra fila de envio (CloudStream); (2) ARQUIVO — se o iPhone recusar o modo fragmentado, grava um .mov no aparelho
-// (fragmentado a cada 2 s, sobrevive a travamento) que sobe ao parar. Toda chamada que o AVFoundation pode recusar com
-// exceção passa pelo CowboyObjC.catching: vira mensagem, o app não fecha.
-final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable {
-  private let writer: AVAssetWriter
-  private let video: AVAssetWriterInput
-  private var audio: AVAssetWriterInput?
-  private var start: CMTime?
-  let fileURL: URL?
-  private(set) var dropped = 0
-  private(set) var error: String?
-  var onSegment: ((Data) -> Void)?
-  // 0.9.0: a tomada das 18:24 (0.8.9) subiu com 0 pedaços de vídeo (32 s, 549 quadros perdidos) — contadores pro diagnóstico
-  private(set) var vOK = 0, aOK = 0, aSkip = 0, segs = 0, segBytes = 0
-  // 0.13.0 (pedaços do ProRes): amostras de áudio que entraram e horários do 1º/último quadro — a emenda no PC usa isso
-  private(set) var aSamples = 0, firstVideoPTS: Double?, lastVideoPTS: Double?, firstAudioPTS: Double?
-  private(set) var aGapFills = 0, aGapSec = 0.0   // 0.14.3: buracos do microfone preenchidos com silêncio
-  private var lastAudioEnd: CMTime?
-  private var writingStarted = false
-  /// startWriting adiantado (cria o arquivo e o codificador) — chamado fora da fila de quadros
-  func prestart() -> Bool {
-    guard !writingStarted else { return true }
-    var ok = false
-    if let ex = CowboyObjC.catching({ ok = self.writer.startWriting() }) { error = ex; return false }
-    writingStarted = ok
-    if !ok { error = writer.error?.localizedDescription ?? "não começou a gravar" }
-    return ok
-  }
-  private var audioDone = false
-  var statusCode: Int { writer.status.rawValue }
-  // áudio que não entra (ou parou) faz o gravador segurar o vídeo esperando intercalar e não soltar pedaço nenhum: fecha a
-  // faixa de áudio e o vídeo segue (melhor uma tomada sem som do que nenhuma)
-  func endAudio() {
-    guard !audioDone, let a = audio, start != nil, writer.status == .writing else { return }
-    audioDone = true; pendingAudio.removeAll()
-    _ = CowboyObjC.catching { a.markAsFinished() }
-  }
-  static func make(video videoSettings: [String: Any], audio audioSettings: [String: Any]?, transform: CGAffineTransform, file: URL?) throws -> SegmentWriter {
-    var made: SegmentWriter?
-    var thrown: Error?
-    let ex = CowboyObjC.catching {
-      do { made = try SegmentWriter(video: videoSettings, audio: audioSettings, transform: transform, file: file) } catch { thrown = error }
-    }
-    if let ex { throw NSError(domain: "CowboyWriter", code: 2, userInfo: [NSLocalizedDescriptionKey: ex]) }
-    if let thrown { throw thrown }
-    guard let made else { throw NSError(domain: "CowboyWriter", code: 3, userInfo: [NSLocalizedDescriptionKey: "gravador não criado"]) }
-    return made
-  }
-  private init(video videoSettings: [String: Any], audio audioSettings: [String: Any]?, transform: CGAffineTransform, file: URL?) throws {
-    fileURL = file
-    if let file {
-      writer = try AVAssetWriter(outputURL: file, fileType: .mov)
-      writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
-    } else {
-      writer = AVAssetWriter(contentType: UTType(AVFileType.mp4.rawValue) ?? .mpeg4Movie)
-      writer.outputFileTypeProfile = .mpeg4AppleHLS
-      writer.preferredOutputSegmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
-    }
-    video = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-    video.expectsMediaDataInRealTime = true
-    video.transform = transform
-    guard writer.canAdd(video) else { throw NSError(domain: "CowboyWriter", code: 1, userInfo: [NSLocalizedDescriptionKey: "O iPhone recusou o formato de vídeo do gravador"]) }
-    writer.add(video)
-    if let audioSettings {
-      let a = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-      a.expectsMediaDataInRealTime = true
-      if writer.canAdd(a) { writer.add(a); audio = a }
-    }
-    super.init()
-    if file == nil { writer.delegate = self }
-  }
-  var hasAudio: Bool { audio != nil }
-  var started: Bool { start != nil }
-  var failed: String? { error ?? (writer.status == .failed ? (writer.error?.localizedDescription ?? "falhou") : nil) }
-  func appendVideo(_ sample: CMSampleBuffer) {
-    guard error == nil else { return }
-    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-    if start == nil {
-      var ok = false
-      let ex = CowboyObjC.catching {
-        if self.fileURL == nil { self.writer.initialSegmentStartTime = pts }
-        ok = self.writingStarted ? true : self.writer.startWriting()
-        if ok { self.writingStarted = true; self.writer.startSession(atSourceTime: pts) }
-      }
-      if let ex { error = ex; return }
-      guard ok else { error = writer.error?.localizedDescription ?? "não começou a gravar"; return }
-      start = pts
-      aPreRoll = pendingAudio.filter { CMSampleBufferGetPresentationTimeStamp($0) >= pts }.count
-      drainAudio()   // pré-rolo: o áudio desde o 1º quadro entra antes do 1º segmento fechar (init com as duas trilhas)
-    }
-    guard writer.status == .writing else { return }
-    if !pendingAudio.isEmpty { drainAudio() }
-    if video.isReadyForMoreMediaData {
-      var appended = false
-      if let ex = CowboyObjC.catching({ appended = self.video.append(sample) }) { error = ex; return }
-      if appended { vOK += 1; if firstVideoPTS == nil { firstVideoPTS = pts.seconds }; lastVideoPTS = pts.seconds } else { dropped += 1 }
-    } else { dropped += 1 }
-  }
-  // PRÉ-ROLO DE ÁUDIO (0.14.2) — as tomadas de 05/12 (0.14.1) chegaram com o init (pedaço 0) declarando SÓ o vídeo e o áudio
-  // aparecendo do 2º fragmento em diante: ffmpeg/AVPlayer paravam no 1º segundo ("could not find corresponding trex id 2").
-  // Causa: com a estabilização Extrema o quadro chega ~1,6 s DEPOIS do seu horário, e o áudio desse intervalo (que já tinha
-  // chegado) era jogado fora por ser anterior ao `start`. O 1º segmento de 1 s ficava sem amostra de áudio e o AVAssetWriter
-  // (perfil mpeg4AppleHLS) monta o init só com as trilhas que têm amostra no 1º segmento. Agora o áudio que chega antes do
-  // 1º quadro fica guardado (cópia própria, últimos 4 s) e entra assim que a sessão começa: o 1º segmento já leva áudio
-  // desde o 1º quadro, o init sai com as duas trilhas e a tomada não perde mais o 1,6 s inicial de som.
-  private var pendingAudio: [CMSampleBuffer] = []
-  private static let preRollSeconds = 4.0, maxQueuedSeconds = 6.0
-  private(set) var aPreRoll = 0
-  static func copyAudio(_ s: CMSampleBuffer) -> CMSampleBuffer {
-    guard let fmt = CMSampleBufferGetFormatDescription(s), let src = CMSampleBufferGetDataBuffer(s) else { return s }
-    var block: CMBlockBuffer?
-    guard CMBlockBufferCreateContiguous(allocator: kCFAllocatorDefault, sourceBuffer: src, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-                                        offsetToData: 0, dataLength: 0, flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &block) == kCMBlockBufferNoErr, let block else { return s }
-    var out: CMSampleBuffer?
-    guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmt,
-            sampleCount: CMSampleBufferGetNumSamples(s), presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(s), packetDescriptions: nil, sampleBufferOut: &out) == noErr,
-          let out else { return s }
-    return out
-  }
-  private func trimQueue(_ keep: Double) {
-    guard let last = pendingAudio.last else { return }
-    let tl = CMSampleBufferGetPresentationTimeStamp(last).seconds
-    while let f = pendingAudio.first, tl - CMSampleBufferGetPresentationTimeStamp(f).seconds > keep { pendingAudio.removeFirst(); if start != nil { aSkip += 1 } }
-  }
-  /// entrega o áudio guardado na ordem, enquanto a entrada aceitar
-  private func drainAudio() {
-    guard error == nil, !audioDone, let start, let audio, writer.status == .writing else { return }
-    while let s = pendingAudio.first {
-      let pts = CMSampleBufferGetPresentationTimeStamp(s)
-      if pts < start { pendingAudio.removeFirst(); continue }
-      guard audio.isReadyForMoreMediaData else { return }
-      // 0.14.3 (10/12): BURACO NO MICROFONE vira SILÊNCIO. Na contemplação de 09/12 o iPhone apertou de memória aos 72 s e o microfone
-      // perdeu 1,40 s; o AAC deste gravador emendou o som sem o vão e tudo depois ficou 1,40 s ADIANTADO (o ProRes, que grava pelo
-      // horário, deixou o vão e ficou certo). Agora o vão é preenchido com silêncio no horário certo, em blocos de até 0,5 s.
-      if let end = lastAudioEnd {
-        let gap = CMTimeSubtract(pts, end).seconds
-        if gap > 0.03 && gap < 30, let sr = Self.sampleRate(s) {
-          var t = end, left = Int((gap * sr).rounded())
-          while left > 0 {
-            guard audio.isReadyForMoreMediaData else { lastAudioEnd = t; return }
-            let n = min(left, Int(sr / 2))
-            guard let sil = Self.silence(like: s, at: t, frames: n) else { left = 0; break }
-            var ok = false
-            if let ex = CowboyObjC.catching({ ok = audio.append(sil) }) { error = ex; return }
-            if !ok { break }
-            t = CMTimeAdd(t, CMTime(value: CMTimeValue(n), timescale: CMTimeScale(sr))); left -= n
-          }
-          aGapFills += 1; aGapSec += gap; lastAudioEnd = t
-        }
-      }
-      pendingAudio.removeFirst()
-      var ok = false
-      if let ex = CowboyObjC.catching({ ok = audio.append(s) }) { error = ex; return }
-      if ok {
-        aOK += 1; aSamples += CMSampleBufferGetNumSamples(s); if firstAudioPTS == nil { firstAudioPTS = pts.seconds }
-        if let sr = Self.sampleRate(s) { lastAudioEnd = CMTimeAdd(pts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(s)), timescale: CMTimeScale(sr))) }
-      } else { aSkip += 1 }
-    }
-  }
-  static func sampleRate(_ s: CMSampleBuffer) -> Double? {
-    guard let f = CMSampleBufferGetFormatDescription(s), let a = CMAudioFormatDescriptionGetStreamBasicDescription(f)?.pointee, a.mSampleRate > 0 else { return nil }
-    return a.mSampleRate
-  }
-  /// bloco de silêncio PCM no mesmo formato da amostra do microfone, começando em `t`
-  static func silence(like s: CMSampleBuffer, at t: CMTime, frames: Int) -> CMSampleBuffer? {
-    guard frames > 0, let fmt = CMSampleBufferGetFormatDescription(s), let a = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee,
-          a.mFormatID == kAudioFormatLinearPCM, a.mBytesPerFrame > 0 else { return nil }
-    let planar = (a.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-    let bytes = Int(a.mBytesPerFrame) * frames * (planar ? Int(max(1, a.mChannelsPerFrame)) : 1)
-    var block: CMBlockBuffer?
-    guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes, blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == kCMBlockBufferNoErr,
-          let block, CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes) == kCMBlockBufferNoErr else { return nil }
-    var out: CMSampleBuffer?
-    guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmt,
-            sampleCount: frames, presentationTimeStamp: t, packetDescriptions: nil, sampleBufferOut: &out) == noErr else { return nil }
-    return out
-  }
-  func appendAudio(_ sample: CMSampleBuffer) {
-    guard error == nil, !audioDone, audio != nil else { return }
-    if start == nil {
-      guard writer.status == .unknown || writer.status == .writing else { return }
-      pendingAudio.append(Self.copyAudio(sample)); trimQueue(Self.preRollSeconds)
-      return
-    }
-    guard let start, writer.status == .writing, CMSampleBufferGetPresentationTimeStamp(sample) >= start else { return }
-    // fila em vez de descarte quando a entrada está cheia (antes: amostra perdida = buraco no som)
-    if !pendingAudio.isEmpty || !(audio?.isReadyForMoreMediaData ?? false) {
-      pendingAudio.append(Self.copyAudio(sample)); trimQueue(Self.maxQueuedSeconds)
-      drainAudio(); return
-    }
-    pendingAudio.append(sample); drainAudio()
-  }
-  func finish(_ done: @escaping @Sendable (Bool) -> Void) {
-    guard start != nil, writer.status == .writing else { if writer.status == .writing || writer.status == .unknown { _ = CowboyObjC.catching { self.writer.cancelWriting() } }; done(false); return }
-    drainAudio(); pendingAudio.removeAll()
-    let w = writer
-    let ex = CowboyObjC.catching {
-      self.video.markAsFinished(); if !self.audioDone { self.audio?.markAsFinished() }
-      w.finishWriting { done(w.status == .completed) }
-    }
-    if ex != nil { done(false) }
-  }
-  func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data, segmentType: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
-    segs += 1; segBytes += segmentData.count
-    // 0.14.2: confere o init — gravador com áudio cujo init não declara a trilha de som = tomada que não toca no servidor
-    if segmentType == .initialization {
-      let soun = segmentData.range(of: Data("soun".utf8)) != nil
-      Diag.step("init-trilhas", ["audio_no_init": soun, "tem_audio": audio != nil, "pre_rolo": aPreRoll, "a": aOK, "bytes": segmentData.count], send: !soun && audio != nil)
-    }
-    onSegment?(segmentData)
-  }
-}
-
 // All device/session operations are serialized on `queue`; frames/audio on `dataQueue`. Published UI state goes to main.
 final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
   let session = AVCaptureSession()
   let renderer = PreviewRenderer()
   private let queue = DispatchQueue(label: "cowboy.native.camera", qos: .userInitiated)
   private let dataQueue = DispatchQueue(label: "cowboy.native.data", qos: .userInteractive)
+  // 0.16.0: som em fila própria. Na fila dos quadros, uma conta mais longa (troca de lente) segurava o microfone e o iOS joga fora
+  // amostra de som que espera demais.
+  private let audioQueue = DispatchQueue(label: "cowboy.native.audio", qos: .userInteractive)
   private let videoOut = AVCaptureVideoDataOutput()
   private let audioOut = AVCaptureAudioDataOutput()
   private let fastOut = AVCaptureVideoDataOutput()   // prévia do zoom: sem estabilização, tempo real (nunca vai pro arquivo)
@@ -323,11 +111,11 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   @Published var whiteBalanceAvailable = false
   @Published var manualWhiteBalance = false
   @Published var temperature: Double = 5000
+  @Published var tint: Double = 0
   @Published var status = "Câmera aguardando permissão"
   @Published var ready = false
   @Published var recording = false
   @Published var finishing = false
-  @Published var elapsed: Double = 0
   @Published var zoom: Double = 1
   @Published var minimumZoom: Double = 0.5
   @Published var maximumZoom: Double = 10
@@ -343,7 +131,6 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   @Published var colorLocked = false
   @Published var lookID = UserDefaults.standard.string(forKey: "look") ?? "natural"
   @Published var rawLog = false
-  @Published var droppedFrames = 0
   @Published var lightPreview = UserDefaults.standard.object(forKey: "lightPreview") as? Bool ?? true
   @Published var rawScreen = UserDefaults.standard.object(forKey: "telaCrua") as? Bool ?? true   // 0.13.5: tela leve = Log cru
   // 0.13.8 MODO MESTRE (ligado = mestre ProRes ligado): o mestre é o armazenamento. Câmera a 30 qps (o mestre já é 30; 60
@@ -458,14 +245,35 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   }
   @Published var lensMatchOn = UserDefaults.standard.object(forKey: "lensMatch") as? Bool ?? true
   @Published var lensMatchStatus: [String: Int] = [:]
-  // parar na hora: o toque derruba a gravação imediatamente (quadros que chegarem depois não entram)
+  // 0.16.0 — COMEÇO E FIM DA TOMADA (TakeCore.swift). O PARAR marca o INSTANTE do toque e a tela responde na hora; a tomada fecha
+  // quando chega o quadro desse instante (a Extrema entrega cada quadro ~1,5 s depois). Até a 0.15.0 esse último 1,5 s ia pro lixo.
+  // Pedir nova gravação nesse meio-tempo vale: ela entra assim que a anterior fecha, e nada do toque novo se perde.
   private let stopLock = NSLock()
-  private var stopRequested = false
-  private var stopCount = 0   // quantas vezes o PARAR foi pedido (stopLock)
-  // medidor de áudio: pico por canal (dBFS), atualizado ~20×/s, gravando ou não
-  @Published var audioLevels: [Float] = [-80]
-  @Published var audioPeakHold: [Float] = [-80]
-  @Published var audioClip = false
+  private var stopCount = 0, stopTapAt = 0.0                  // stopLock
+  private var captureClock: CMClock?                          // stopLock: relógio que carimba quadros e som
+  private var heard: (pts: Double, host: Double) = (0, 0)     // stopLock: fim do último som e quando chegou
+  // só a fila dos quadros, daqui até `camLog`
+  private let audioRing = AudioRing(seconds: SegmentWriter.preRollSeconds)
+  private var window = TakeWindow(), tailGen = 0, curTake = 0, marked = false, spaceWarned = false
+  private var afterTail: [() -> Void] = []
+  private var memWarn: [Double] = [], hotSince: Double?, frameAt = 0.0
+  private var camLog: CamLog?
+  // só a thread principal, daqui até `master`
+  private var takeNo = 0, mounting = 0
+  private var lastArgs: (owner: String, aspect: String, look: LookPreset)?
+  private var resumeWant: (why: String, at: Double)?
+  private var autoResumes: [Double] = []
+  /// aviso grande na tela até o operador tocar (o que parou, por quê, e que o filmado está salvo)
+  @Published var notice = ""
+  @Published private(set) var micName = ""
+  @Published private(set) var master = MasterState.off
+  @Published private(set) var takeCid: String?                // tomada na nuvem em andamento (ou a última)
+  let live = CameraLive(), meterModel = AudioMeterModel()
+  static let spaceStart: Int64 = 800_000_000, spaceStop: Int64 = 500_000_000, spaceWarn: Int64 = 2_000_000_000
+  /// volta a gravar sozinho depois de uma interrupção curta (ligação, câmera reiniciada)
+  static var autoResume: Bool { get { UserDefaults.standard.object(forKey: "retomarSozinho") as? Bool ?? true } set { UserDefaults.standard.set(newValue, forKey: "retomarSozinho") } }
+  /// trechos da tela pra análise de zoom (leitura da GPU na thread da tela): só quando ligado em Ajustes
+  static var sendClips: Bool { get { UserDefaults.standard.bool(forKey: "trechosTela") } set { UserDefaults.standard.set(newValue, forKey: "trechosTela") } }
   private var meterAcc: [Float] = []
   private var meterLast = 0.0
   private var holdValues: [Float] = []
@@ -475,10 +283,11 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   var onSaved: ((URL, String?) -> Void)?
   var spaceMeta: (() -> [String: Any])?
 
-  static let bitrates: [(label: String, bps: Int?)] = [("Máxima do iPhone", nil), ("80 Mb/s", 80_000_000), ("50 Mb/s", 50_000_000), ("35 Mb/s", 35_000_000), ("20 Mb/s (4G)", 20_000_000)]
+  // a ordem é a salva no aparelho: opção nova entra no fim
+  static let bitrates: [(label: String, bps: Int?)] = [("Automática", nil), ("80 Mb/s", 80_000_000), ("50 Mb/s", 50_000_000), ("35 Mb/s", 35_000_000), ("20 Mb/s (4G)", 20_000_000), ("100 Mb/s", 100_000_000)]
 
   func start() {
-    renderer.tap.refill()
+    if Self.sendClips { renderer.tap.refill() }
     syncEffects()
     LensSwitchHider.geometryOn = false   // 0.9.0: troca parada = dissolve (ver ZoomKernel)
     Task {
@@ -486,6 +295,8 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       let audio = await AVCaptureDevice.requestAccess(for: .audio)
       guard camera && audio else { publish { self.status = "Libere câmera e microfone nos Ajustes do iPhone" }; return }
       MotionHub.shared.start()
+      // ligação em "faixa" e alarme não cortam a tomada: só se a pessoa atender
+      try? AVAudioSession.sharedInstance().setPrefersNoInterruptionsFromSystemAlerts(true)
       observeSession()
       queue.async {
         self.wanted = true
@@ -502,7 +313,10 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
           if !self.session.isRunning { self.retryRunning(0) }
           self.configureStabilization()
           self.startTelemetry()
-          self.publish { self.ready = true }
+          self.noteClock()
+          let on = self.session.isRunning
+          self.publish { self.ready = on; self.refreshMaster(); self.tryResume() }
+          self.readMic()
         } catch { self.publish { self.status = error.localizedDescription } }
       }
     }
@@ -513,27 +327,48 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     guard !observing else { return }; observing = true
     let nc = NotificationCenter.default
     nc.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] n in
-      let why = (n.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int) ?? -1
+      let why = (n.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int) ?? -1, text = Self.interruption(why)
       Diag.step("session-interrupted", ["why": why])
-      self?.publish { self?.status = "Câmera em uso por outra tela — volta sozinha" }
+      self?.publish { self?.ready = false; self?.status = "Câmera parada: \(text). Volta sozinha." }
+      self?.dataQueue.async { self?.breakTake(text, resume: why != 1) }
     }
     nc.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
       Diag.step("session-resumed")
-      self?.queue.async { guard let self, self.wanted else { return }; if !self.session.isRunning { self.session.startRunning() }; self.publish { self.ready = self.session.isRunning } }
+      self?.queue.async {
+        guard let self, self.wanted else { return }
+        if !self.session.isRunning { self.session.startRunning() }
+        let on = self.session.isRunning
+        self.publish { self.ready = on; self.tryResume() }
+        if !on { self.retryRunning(0) }
+      }
     }
     nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] n in
       let err = (n.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "?"
       Diag.step("session-error", ["err": err])
+      self?.dataQueue.async { self?.breakTake("a câmera do iPhone reiniciou", resume: true) }
       self?.retryRunning(0)
+    }
+    nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in self?.dataQueue.async { self?.memoryWarning() } }
+    nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in self?.readMic() }
+    DeviceStatus.shared.onSpace = { [weak self] free in self?.spaceChanged(free) }
+  }
+  static func interruption(_ why: Int) -> String {
+    switch why {
+    case 1: return "o app saiu da tela"
+    case 2: return "uma ligação ou outro app pegou o microfone"
+    case 3: return "outro app pegou a câmera"
+    case 4: return "o iPhone não usa a câmera com dois apps na tela"
+    case 5: return "o iPhone esquentou demais e desligou a câmera"
+    default: return "o iPhone interrompeu a câmera"
     }
   }
   private var wanted = false   // fila `queue`: a câmera de vídeo deve estar aberta?
   private func retryRunning(_ n: Int) {
     queue.asyncAfter(deadline: .now() + 0.5) {
       guard self.wanted else { return }   // fechada de propósito (foto, scan, fundo): não religa a câmera sozinha
-      guard !self.session.isRunning else { self.publish { self.ready = true }; return }
+      guard !self.session.isRunning else { self.publish { self.ready = true; self.tryResume() }; return }
       self.session.startRunning()
-      if self.session.isRunning { Diag.step("session-restarted", ["tries": n + 1]); self.publish { self.ready = true } }
+      if self.session.isRunning { Diag.step("session-restarted", ["tries": n + 1]); self.noteClock(); self.publish { self.ready = true; self.tryResume() } }
       else if n < 20 { self.retryRunning(n + 1) }
     }
   }
@@ -674,7 +509,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         session.addInput(audio); session.addOutput(videoOut); session.addOutput(audioOut)
         videoOut.alwaysDiscardsLateVideoFrames = false
         videoOut.setSampleBufferDelegate(self, queue: dataQueue)
-        audioOut.setSampleBufferDelegate(self, queue: dataQueue)
+        audioOut.setSampleBufferDelegate(self, queue: audioQueue)
         if session.canAddOutput(fastOut) {
           session.addOutput(fastOut); fastOut.alwaysDiscardsLateVideoFrames = true; fastOut.setSampleBufferDelegate(self, queue: fastQueue); fastOK = true
         }
@@ -917,13 +752,25 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     switch Int(angle) { case 0: return .up; case 180: return .down; case 270: return .left; default: return .right }
   }
   private func reconfigure(_ action: @escaping @Sendable () throws -> Void) {
-    queue.async {
-      guard !self.isRecording else { self.publish { self.status = "Pare a gravação antes de trocar câmera, formato ou codec" }; return }
-      self.publish { self.ready = false }
-      self.renderer.freeze()
-      do { try self.guarded(action); self.publish { self.ready = self.session.isRunning } }
-      catch { Diag.step("config-fail", ["err": error.localizedDescription]); self.publish { self.ready = self.session.isRunning; self.status = error.localizedDescription } }
-      self.renderer.thaw()
+    dataQueue.async {
+      let busy = "Pare a gravação antes de trocar câmera, formato ou codec"
+      guard self.writer == nil || self.window.stopAt != nil else { self.publish { self.status = busy }; return }
+      self.whenFree {
+        guard !self.isRecording else { self.publish { self.status = busy }; return }
+        self.publish { self.ready = false }
+        self.renderer.freeze()
+        do { try self.guarded(action); self.noteClock(); let on = self.session.isRunning; self.publish { self.ready = on; self.refreshMaster() } }
+        catch { Diag.step("config-fail", ["err": error.localizedDescription]); self.publish { self.ready = self.session.isRunning; self.status = error.localizedDescription } }
+        self.renderer.thaw()
+        DeviceStatus.shared.refresh()
+      }
+    }
+  }
+  /// roda na `queue` quando não há tomada aberta (se a última ainda está recebendo os quadros finais, espera ela fechar)
+  private func whenFree(_ action: @escaping () -> Void) {
+    dataQueue.async {
+      let go: () -> Void = { self.queue.async { action() } }
+      if self.writer != nil { self.afterTail.append(go) } else { go() }
     }
   }
   // o AVFoundation recusa configuração inválida com exceção (fecharia o app): vira erro comum
@@ -966,7 +813,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   }
   func setZoomInstant(_ value: Bool) { UserDefaults.standard.set(value, forKey: "zoomInstant2"); renderer.zoomInstant = value; publish { self.zoomInstant = value } }
   func setMasterMode(_ on: Bool) {
-    ProResPrefs.enabled = on; masterOn = on; publish { self.masterMode = on }
+    ProResPrefs.enabled = on; masterOn = on; publish { self.masterMode = on; self.refreshMaster() }
     if on { setLightPreview(true); setRawScreen(true); UserDefaults.standard.set(4, forKey: "stab"); UserDefaults.standard.set(true, forKey: "stabMestre"); publish { self.stabilizationChoice = 4 } }
     Diag.step("modo-mestre", ["on": on])
     reconfigure {
@@ -1305,18 +1152,54 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     timer.schedule(deadline: .now(), repeating: .seconds(1))
     timer.setEventHandler { [weak self] in
       guard let self, let cam = self.device, self.session.isRunning else { return }
-      let iso = Double(cam.iso), shutter = 1 / max(0.000001, CMTimeGetSeconds(cam.exposureDuration)), position = Double(cam.lensPosition), bias = Double(cam.exposureTargetBias)
-      var temp = self.temperature
+      let seconds = CMTimeGetSeconds(cam.exposureDuration), position = (Double(cam.lensPosition) * 1000).rounded() / 1000
+      let iso = Double(cam.iso).rounded(), shutter = (1 / max(0.000001, seconds)).rounded(), bias = (Double(cam.exposureTargetBias) * 100).rounded() / 100
+      var temp = self.temperature, tint = self.tint
       _ = CowboyObjC.catching {
         var g = cam.deviceWhiteBalanceGains; let mx = cam.maxWhiteBalanceGain
         guard g.redGain.isFinite, g.greenGain.isFinite, g.blueGain.isFinite, mx >= 1 else { return }
         g.redGain = max(1, min(mx, g.redGain)); g.greenGain = max(1, min(mx, g.greenGain)); g.blueGain = max(1, min(mx, g.blueGain))
-        temp = Double(cam.temperatureAndTintValues(for: g).temperature)
+        let v = cam.temperatureAndTintValues(for: g)
+        temp = (Double(v.temperature) / 10).rounded() * 10; tint = Double(v.tint).rounded()
       }
       let actual = self.videoOut.connection(with: .video)?.activeVideoStabilizationMode ?? .off
-      self.publish { self.iso = iso; self.shutter = shutter; self.lensPosition = position; self.exposureBias = bias; self.temperature = temp; self.activeMode = actual }
+      // 0.16.0: só avisa a tela do que mudou
+      self.publish {
+        self.put(\.iso, iso); self.put(\.shutter, shutter); self.put(\.lensPosition, position); self.put(\.exposureBias, bias)
+        self.put(\.temperature, temp); self.put(\.tint, tint); self.put(\.activeMode, actual)
+      }
+      self.everySecond(cam, iso: iso, exposure: seconds, temp: temp, tint: tint, focus: position)
     }
     telemetry = timer; timer.resume()
+  }
+  private func put<T: Equatable>(_ k: ReferenceWritableKeyPath<NativeCamera, T>, _ v: T) { if self[keyPath: k] != v { self[keyPath: k] = v } }
+  /// 1×/s na `queue`: linha do relatório da câmera + vigia (câmera que parou de mandar quadro, calor no limite)
+  private func everySecond(_ cam: AVCaptureDevice, iso: Double, exposure: Double, temp: Double, tint: Double, focus: Double) {
+    let at = clockNow, zoom = Double(cam.videoZoomFactor / base), st = DeviceStatus.shared, heat = DeviceStatus.heatNow
+    let type = cam.activePrimaryConstituent?.deviceType ?? cam.deviceType
+    let lens = type == .builtInUltraWideCamera ? "ultra" : type == .builtInTelephotoCamera ? "tele" : cam.position == .front ? "frontal" : "principal"
+    dataQueue.async {
+      let a = self.meterModel.second()
+      guard let w = self.writer, self.window.stopAt == nil else { self.hotSince = nil; return }
+      if let log = self.camLog, let v0 = w.firstVideoPTS {
+        log.add(CamLog.line(t: max(0, at - v0), iso: iso, exposure: exposure, wb: temp, tint: tint, lens: lens, zoom: zoom, focus: focus, heat: heat, pressure: self.pressureLevel,
+          battery: st.battery, freeGB: Double(st.freeBytes) / 1e9, drops: w.dropped + (self.recStart == nil ? 0 : self.capDrop - self.capDropBase), rms: a.rms, peak: a.peak))
+      }
+      let now = CACurrentMediaTime()
+      // calor: o degrau depois do crítico é o iPhone DESLIGAR a câmera. 20 s no crítico → larga o mestre pra salvar a tomada
+      if self.pressureLevel >= 3 { if let h = self.hotSince { if now - h > 20 { self.dropMaster("o iPhone chegou no limite do calor") } } else { self.hotSince = now } } else { self.hotSince = nil }
+      if now - self.frameAt > 4 {
+        Diag.step("camera-parada", ["s": String(format: "%.1f", now - self.frameAt), "calor": Self.thermalName(), "pressao": self.pressureLevel])
+        self.breakTake("a câmera parou de mandar imagem", resume: true)
+        self.queue.async {
+          guard self.wanted, !self.session.isInterrupted else { return }
+          self.session.stopRunning(); self.session.startRunning(); self.noteClock()
+          let on = self.session.isRunning
+          self.publish { self.ready = on; self.tryResume() }
+          if !on { self.retryRunning(0) }
+        }
+      }
+    }
   }
   func lockColor(_ locked: Bool) {
     control { cam in
@@ -1413,6 +1296,13 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       }
     }
   }
+  /// obturador de cinema pelo ângulo: 180° em 30 qps = 1/60. `nil` volta pro automático
+  func setShutterAngle(_ degrees: Double?) {
+    guard let degrees else { setExposure(false); return }
+    setExposure(true, iso: nil, shutter: recordFPS * 360 / max(1, min(360, degrees)))
+  }
+  /// cadência do formato (o obturador por ângulo depende dela)
+  var recordFPS: Double { Double(profileID.components(separatedBy: "@").last ?? "") ?? 30 }
   func setExposureBias(_ value: Double) {
     control { cam in
       let bias = max(Double(cam.minExposureTargetBias), min(Double(cam.maxExposureTargetBias), value))
@@ -1420,28 +1310,156 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       self.publish { self.exposureBias = bias }
     }
   }
-  func setWhiteBalance(_ manual: Bool, temperature: Double? = nil) {
+  func setWhiteBalance(_ manual: Bool, temperature: Double? = nil, tint: Double? = nil) {
     control { cam in
       if manual {
         guard cam.isWhiteBalanceModeSupported(.locked) else { throw self.failure("Balanço de branco manual indisponível") }
         let current = cam.temperatureAndTintValues(for: cam.deviceWhiteBalanceGains)
-        var gains = cam.deviceWhiteBalanceGains(for: AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(max(2000, min(10000, temperature ?? Double(current.temperature)))), tint: current.tint))
+        var gains = cam.deviceWhiteBalanceGains(for: AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(max(2000, min(10000, temperature ?? Double(current.temperature)))), tint: tint.map { Float(max(-150, min(150, $0))) } ?? current.tint))
         gains.redGain = max(1, min(cam.maxWhiteBalanceGain, gains.redGain)); gains.greenGain = max(1, min(cam.maxWhiteBalanceGain, gains.greenGain)); gains.blueGain = max(1, min(cam.maxWhiteBalanceGain, gains.blueGain))
         cam.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
       } else if cam.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { cam.whiteBalanceMode = .continuousAutoWhiteBalance }
-      self.publish { self.manualWhiteBalance = manual; self.colorLocked = false; if let temperature { self.temperature = max(2000, min(10000, temperature)) } }
+      self.publish { self.manualWhiteBalance = manual; self.colorLocked = false; if let temperature { self.temperature = max(2000, min(10000, temperature)) }; if let tint { self.tint = tint } }
     }
   }
 
   // ---- gravar: direto na nuvem
+  // ---- 0.16.0: relógio da câmera, tomada no ar, corte por fora e volta sozinha
+  private func noteClock() { let c = session.synchronizationClock; stopLock.lock(); captureClock = c; stopLock.unlock() }   // fila `queue`
+  /// "agora" no mesmo relógio que carimba quadros e som
+  private var clockNow: Double {
+    stopLock.lock(); let c = captureClock, h = heard; stopLock.unlock()
+    let t = CMClockGetTime(c ?? CMClockGetHostTimeClock()).seconds, host = CACurrentMediaTime()
+    // o relógio tem de bater com o carimbo do microfone; se não bater, vale o carimbo
+    if h.host > 0, host - h.host < 2, abs(h.pts + host - h.host - t) > 0.5 { return h.pts + host - h.host }
+    return t
+  }
+  private func notStarted(_ no: Int, _ why: String) {
+    Diag.step("nao-gravou", ["por": why])
+    publish {
+      if self.mounting == no { self.mounting = 0 }
+      guard self.takeNo == no else { return }
+      self.recording = false; self.finishing = false; self.notice = "Não começou a gravar: \(why)."; self.refreshMaster()
+    }
+  }
+  /// põe no ar a tomada já montada; PARAR pedido enquanto ela montava vale do mesmo jeito
+  private func install(_ no: Int, since n: Int, _ body: @escaping () -> Void) {
+    dataQueue.async {
+      self.curTake = no; self.window = TakeWindow(); self.marked = false; self.spaceWarned = false; self.memWarn = []; self.hotSince = nil; self.frameAt = CACurrentMediaTime()
+      body()
+      DeviceStatus.shared.setRecording(true)
+      self.publish { if self.mounting == no { self.mounting = 0 } }
+      self.stopLock.lock(); let asked = self.stopCount != n, at = self.stopTapAt; self.stopLock.unlock()
+      if asked { Diag.step("parar-durante-inicio"); self.beginStop(at: at, immediate: false) }
+    }
+  }
+  private func takeAudio(_ s: CMSampleBuffer) {   // fila dos quadros; `s` é cópia própria
+    audioRing.add(s)
+    guard let writer else { return }
+    let dur = Double(CMSampleBufferGetNumSamples(s)) / (SegmentWriter.sampleRate(s) ?? 48000)
+    guard window.takesAudio(CMSampleBufferGetPresentationTimeStamp(s).seconds, seconds: dur) else { return }
+    proRec?.appendAudio(s); writer.appendAudio(s); liveWriter?.appendAudio(s)
+  }
+  /// a tomada foi cortada por fora (ligação, câmera reiniciou, gravador falhou): fecha o que há, avisa e, se der, volta a gravar
+  private func breakTake(_ why: String, resume: Bool) {   // fila dos quadros
+    guard writer != nil else { return }
+    let asked = window.stopAt != nil, at = CameraLive.clock(elapsedMs / 1000), now = CACurrentMediaTime()
+    if !asked { window.stop(at: clockNow) }
+    Diag.step("tomada-cortada", ["por": why, "em": at, "ja_parando": asked, "volta": resume])
+    endTake()
+    guard !asked else { return }
+    publish {
+      self.notice = "A gravação parou em \(at): \(why). O que foi filmado está salvo."
+      if resume { self.resumeWant = (why, now); self.tryResume() }
+    }
+  }
+  private func tryResume() {   // thread principal
+    guard let w = resumeWant, Self.autoResume, ready, !recording, let a = lastArgs, UIApplication.shared.applicationState == .active else { return }
+    let now = CACurrentMediaTime()
+    guard now - w.at < 180 else { resumeWant = nil; return }
+    autoResumes = autoResumes.filter { now - $0 < 60 }
+    guard autoResumes.count < 3 else { resumeWant = nil; notice = "A gravação caiu 3 vezes seguidas (\(w.why)). Toque em gravar quando a câmera voltar ao normal."; return }
+    autoResumes.append(now); resumeWant = nil
+    Diag.step("volta-a-gravar", ["por": w.why])
+    record(owner: a.owner, aspect: a.aspect, look: a.look)
+    notice = "Voltou a gravar sozinho, em uma tomada nova (antes: \(w.why)). O trecho anterior está salvo."
+  }
+  /// memória do iPhone apertada: o mestre ProRes é o que mais pesa e sai primeiro; o arquivo principal não perde quadro
+  private func memoryWarning() {   // fila dos quadros
+    let now = CACurrentMediaTime()
+    memWarn = memWarn.filter { now - $0 < 20 } + [now]
+    if writer != nil, memWarn.filter({ now - $0 < 10 }).count >= 2 { dropMaster("o iPhone ficou sem memória") }
+  }
+  private func dropMaster(_ why: String) { guard let pr = proRec, pr.running else { return }; pr.abandon(why) }   // avisa pelo onStop
+  private func masterStopped(_ why: String) {   // fila dos quadros
+    let at = CameraLive.clock(elapsedMs / 1000)
+    publish { self.master = .stopped(why); self.notice = "O mestre ProRes parou em \(at): \(why). A gravação principal segue com todos os quadros." }
+  }
+  private func refreshMaster() {   // thread principal
+    guard !recording else { return }
+    put(\.master, !masterMode ? .off : DeviceStatus.shared.freeBytes < ProResPolicy.minFreeBytes + 1_000_000_000 ? .noSpace : .ready)
+  }
+  /// espaço medido (2 s gravando, 20 s parado): quanto ainda cabe, aviso e parada limpa antes de o disco encher
+  private func spaceChanged(_ free: Int64) {
+    publish {
+      let p = self.videoSize, w = Int(max(p.width, p.height)), h = Int(min(p.width, p.height)), fps = self.recordFPS
+      let bps = Self.bitrates[max(0, min(Self.bitrates.count - 1, self.bitrateChoice))].bps ?? BitratePolicy.auto(width: w, height: h, fps: fps, master: self.masterMode, freeBytes: free)
+      let rate = ProResPolicy.gbPerMinute(HomePC.shared.reachable ? ProResPrefs.home : ProResPrefs.away, width: w, height: h, fps: fps)
+      self.live.room(BitratePolicy.minutes(freeBytes: free, bitrate: bps), self.masterMode ? max(0, Int(Double(free - ProResPolicy.minFreeBytes) / 1e9 / max(0.1, rate))) : -1)
+      self.refreshMaster()
+    }
+    dataQueue.async {
+      guard self.writer != nil, self.window.stopAt == nil else { return }
+      let no = self.curTake
+      if free < Self.spaceStop {
+        let at = self.clockNow, mark = CameraLive.clock(self.elapsedMs / 1000)
+        Diag.step("parou-sem-espaco", ["livre_mb": free / 1_000_000, "em": mark])
+        self.publish { if self.takeNo == no { self.recording = false; self.finishing = true; self.notice = "A gravação parou em \(mark): o iPhone ficou sem espaço. O que foi filmado está salvo." } }
+        self.beginStop(at: at, immediate: false)
+      } else if free < Self.spaceWarn, !self.spaceWarned {
+        self.spaceWarned = true
+        self.publish { self.notice = String(format: "Pouco espaço: %.1f GB livres no iPhone. A gravação para sozinha, com tudo salvo, antes de encher.", Double(free) / 1e9) }
+      }
+    }
+  }
+  /// marca um instante da tomada ("boa", "errou", microfone trocado): vai junto pra galeria e pro agente da VPS
+  func addMark(_ kind: String, text: String? = nil) {
+    let at = clockNow
+    dataQueue.async {
+      guard let cid = self.recCid, let v0 = self.writer?.firstVideoPTS else { return }
+      CloudStream.shared.addMark(cid, at: max(0, at - v0), kind: kind, text: text)
+    }
+  }
+  /// qual microfone está valendo; trocou no meio da tomada = aviso e marca no ponto
+  private func readMic() {
+    audioQueue.async {
+      let name = AVAudioSession.sharedInstance().currentRoute.inputs.first?.portName ?? ""
+      self.publish {
+        guard name != self.micName else { return }
+        let before = self.micName; self.micName = name
+        guard !before.isEmpty, self.recording else { return }
+        Diag.step("microfone-mudou", ["de": before, "para": name])
+        self.addMark("microfone", text: name.isEmpty ? "sem microfone" : name)
+        self.notice = name.isEmpty ? "O microfone saiu do ar. A imagem segue gravando e o som volta quando ele voltar." : "O microfone mudou para \(name)."
+      }
+    }
+  }
+
   func record(owner: String, aspect: String, look: LookPreset) {
+    guard !recording else { return }
+    takeNo += 1; let no = takeNo
+    mounting = no; lastArgs = (owner, aspect, look); resumeWant = nil
+    recording = true; finishing = false; live.begin(); meterModel.beginTake()   // a tela responde no toque
     let convert = convertRec709, bitrate = Self.bitrates[max(0, min(Self.bitrates.count - 1, bitrateChoice))].bps
     let fxLive = motionBlur && !fxRender && !masterOn, fxRend = motionBlur && fxRender && !masterOn, fxDeg = blurAngle   // 0.13.8: modo mestre sem efeitos
     let mistL = Mist.level(mistLevel)
     let horizon: Double? = rotation.map { Double($0.videoRotationAngleForHorizonLevelCapture) }   // lido na thread principal
     stopLock.lock(); let myStop = stopCount; stopLock.unlock()
-    queue.async {
-      guard self.configured, self.session.isRunning, !self.isRecording, let cam = self.device else { return }
+    whenFree {
+      guard self.configured, self.session.isRunning, !self.session.isInterrupted, let cam = self.device else { self.notStarted(no, "a câmera não está ligada"); return }
+      let freeNow = DeviceStatus.shared.freeBytes
+      guard freeNow > Self.spaceStart else { self.notStarted(no, String(format: "o iPhone tem só %.1f GB livres. Libere espaço", Double(freeNow) / 1e9)); return }
+      self.noteClock()
       do {
         _ = self.frameWarp   // prepara a GPU aqui, fora da fila dos quadros
         Diag.step("record-tap", ["codec": self.requestedCodec.rawValue, "fmt": self.selectedProfile.label, "log": self.requestedLog])
@@ -1466,8 +1484,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if codecName == AVVideoCodecType.hevc.rawValue || codecName == AVVideoCodecType.h264.rawValue {
           compression[AVVideoMaxKeyFrameIntervalDurationKey] = 1.0
           compression[AVVideoExpectedSourceFrameRateKey] = Int(self.selectedProfile.fps.rounded())
-          if let bitrate { compression[AVVideoAverageBitRateKey] = bitrate }
-          else if let rec = compression[AVVideoAverageBitRateKey] as? Int, rec > 120_000_000 { compression[AVVideoAverageBitRateKey] = 120_000_000 }
+          compression[AVVideoAverageBitRateKey] = bitrate ?? BitratePolicy.auto(width: self.selectedProfile.width, height: self.selectedProfile.height, fps: self.selectedProfile.fps, master: self.masterOn, freeBytes: freeNow)
         }
         videoSettings[AVVideoCompressionPropertiesKey] = compression
         // AAC estéreo explícito: o "recomendado" do iPhone 16 pode ser áudio espacial (APAC/4 canais), que o MP4 fragmentado recusa
@@ -1507,20 +1524,20 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let body: [String: Any] = ["label": self.name(cam), "mime": "video/mp4", "settings": meta, "stabilization": ["enabled": false], "facing": isFront ? "user" : "environment",
           "convert": (colorProfile != "rec709" && convert) ? "keep" : "none", "aspect": aspect, "look": lookBody, "recorded_at": ISO8601DateFormatter().string(from: Date())]
         let f = DateFormatter(); f.locale = Locale(identifier: "pt_BR"); f.timeZone = TimeZone(identifier: "America/Sao_Paulo"); f.dateFormat = "dd/MM HH:mm"
+        pro?.onStop = { [weak self] why in self?.masterStopped(why) }
         if let localFile {
-          try JSONEncoder().encode(owner).write(to: localFile.appendingPathExtension("owner"), options: .atomic)
+          do { try JSONEncoder().encode(owner).write(to: localFile.appendingPathExtension("owner"), options: .atomic) } catch { pro?.abandon("a gravação não começou"); throw error }
           let m = NativeCaptureMetadata(width: profile.width, height: profile.height, frameRate: profile.fps, hdr: self.requestedHDR, codec: self.requestedCodec.rawValue, lens: self.name(cam), stabilization: Self.label(mode), colorProfile: colorProfile, convertRec709: convert, captureMode: "avfoundation-file")
-          try JSONEncoder().encode(m).write(to: localFile.appendingPathExtension("capture"), options: .atomic)
-          self.dataQueue.async {
-            self.proRec = pro
-            self.stopLock.lock(); self.stopRequested = false; self.stopLock.unlock()
+          try? JSONEncoder().encode(m).write(to: localFile.appendingPathExtension("capture"), options: .atomic)
+          self.install(no, since: myStop) {
+            let pre = self.audioRing.snapshot(); writer.preload(pre); pro?.preload(pre)   // o som de antes do toque
+            self.proRec = pro; self.camLog = nil
             self.recBaker = baker; self.recMist = mistFile
             self.fileBlur = fxLive && baker != nil; self.fxLogOn = false; self.fxBuffer = ""; self.fxLines = 0; self.lastFileFrame = nil; self.fileXF = nil; self.writerStall = 0
             RecGate.begin(nil, strict: self.masterOn); self.pressureMax = self.pressureLevel; self.capDiagN = 0
             self.writer = writer; self.recCid = nil; self.recOwner = owner; self.recStart = nil; self.recAngle = angle; self.recFront = isFront; self.thumbDone = false; self.gyro = nil; self.elapsedMs = 0
             self.beginFileLead()
-            self.publish { self.recording = true; self.finishing = false; self.elapsed = 0; self.droppedFrames = 0 }
-            self.stopIfAsked(since: myStop)
+            self.publish { self.takeCid = nil; if pro != nil { self.master = .recording } }
           }
           return
         }
@@ -1531,9 +1548,10 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
           CloudStream.shared.side(cid, kind: "cube", data: Data(text.utf8))
         }
         let gyro = GyroLog(url: CloudStream.shared.sideFile(cid, kind: "gcsv"), lens: self.name(cam))
-        writer.onSegment = { [weak self] data in
+        let report = CamLog(url: CloudStream.shared.sideFile(cid, kind: "cam"))
+        writer.onSegment = { [weak self, unowned writer] data in
           guard let self else { return }
-          CloudStream.shared.push(cid, data, durationMs: self.elapsedMs)
+          CloudStream.shared.push(cid, data, durationMs: self.elapsedMs, seconds: writer.segSeconds)
         }
         var liveW: SegmentWriter?
         let uplink = IGLiveUplink.take()
@@ -1552,24 +1570,23 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             Diag.step("ig-live-writer", ["w": lw, "h": lh, "bake": baker != nil])
           } catch { Diag.step("ig-live-writer-fail", ["err": error.localizedDescription]); uplink.close() }
         }
-        self.dataQueue.async {
-          self.proRec = pro
+        self.install(no, since: myStop) {
+          // o som de antes do toque: a imagem começa com o quadro que a estabilização ainda estava segurando
+          let pre = self.audioRing.snapshot(); writer.preload(pre); pro?.preload(pre); liveW?.preload(pre)
+          self.proRec = pro; self.camLog = report
           self.liveWriter = liveW; self.liveUplink = liveW == nil ? nil : uplink; self.liveLastPTS = 0
           if liveW != nil { self.publish { self.onLiveStarted?() } }
-          self.stopLock.lock(); self.stopRequested = false; self.stopLock.unlock()
           self.recBaker = baker; self.recMist = mistFile
           self.fileBlur = fxLive && baker != nil; self.fxLogOn = fxRend; self.fxBuffer = ""; self.fxLines = 0; self.lastFileFrame = nil; self.fileXF = nil; self.writerStall = 0
           self.writer = writer; self.recCid = cid; self.recStart = nil; self.recAngle = angle; self.recFront = isFront; self.thumbDone = false; self.gyro = gyro; self.elapsedMs = 0
           RecGate.begin(cid, strict: self.masterOn); self.pressureMax = self.pressureLevel; self.capDiagN = 0
           MotionHub.shared.attach(gyro)
           self.beginFileLead()
-          self.publish { self.recording = true; self.finishing = false; self.elapsed = 0; self.droppedFrames = 0 }
-          self.stopIfAsked(since: myStop)
+          self.publish { self.takeCid = cid; if pro != nil { self.master = .recording } }
         }
       } catch {
         Diag.step("record-fail", ["err": error.localizedDescription])
-        let why = error.localizedDescription
-        self.publish { self.status = "Não começou a gravar: \(why)" }
+        self.notStarted(no, error.localizedDescription)
       }
     }
   }
@@ -1583,13 +1600,13 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     let codec = AVVideoCodecType(rawValue: flavor.rawValue)
     guard movCodecs.contains(codec) else {
       Diag.step("prores-indisponivel", ["sabor": flavor.label, "codecs": movCodecs.map { $0.rawValue }.joined(separator: ",")])
-      publish { self.status = "ProRes \(flavor.label) indisponível neste formato — gravando só o de sempre" }
+      publish { self.master = .stopped("indisponível neste formato"); self.notice = "ProRes \(flavor.label) indisponível neste formato. Gravando só o arquivo principal." }
       return nil
     }
-    let free = ProResRecorder.freeBytes()
+    let free = DeviceStatus.shared.freeBytes
     guard free >= ProResPolicy.minFreeBytes else {
       Diag.step("prores-sem-espaco", ["livre_gb": Double(free) / 1e9])
-      publish { self.status = String(format: "iPhone com %.1f GB livres — ProRes desligado nesta tomada (o de sempre grava normal)", Double(free) / 1e9) }
+      publish { self.master = .noSpace; self.notice = String(format: "Sem mestre ProRes nesta tomada: %.1f GB livres no iPhone (precisa de 5). O arquivo principal grava normal.", Double(free) / 1e9) }
       return nil
     }
     let d = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription)
@@ -1611,7 +1628,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     } catch {
       Diag.step("prores-writer-fail", ["err": error.localizedDescription, "sabor": flavor.label])
       let why = error.localizedDescription
-      publish { self.status = "O iPhone recusou o ProRes (\(why)) — gravando só o de sempre" }
+      publish { self.master = .stopped(why); self.notice = "O iPhone recusou o ProRes (\(why)). Gravando só o arquivo principal." }
       return nil
     }
   }
@@ -1651,11 +1668,6 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
   private func beginFileLead() {   // fila dos quadros
     fileLast = nil; fileUnder = nil; fileNotes = []; frameWarp?.resetCounters(); fileLead.reset(on: frameWarp != nil)
   }
-  // o PARAR chegou enquanto a gravação ainda montava (até ~0,5 s): antes ele se perdia e o iPhone seguia gravando
-  private func stopIfAsked(since n: Int) {
-    stopLock.lock(); let asked = stopCount != n; stopLock.unlock()
-    if asked { Diag.step("parar-durante-inicio"); stopRecording() }
-  }
   // o quadro como vai pro arquivo: na troca de lente, no mesmo enquadramento (posição e tamanho seguem sem degrau)
   private func fileFrame(_ sample: CMSampleBuffer) -> CMSampleBuffer {
     guard let warp = frameWarp, let pb = CMSampleBufferGetImageBuffer(sample) else { return sample }
@@ -1673,58 +1685,92 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     if out.g.isIdentity { return sample }
     return warp.warp(sample, g: out.g, old: fileUnder, under: out.under) ?? sample
   }
-  func stopRecording() {
-    stopLock.lock(); stopRequested = true; stopCount += 1; stopLock.unlock()
-    publish { if self.recording { self.recording = false; self.finishing = true } }
-    dataQueue.async {
-      guard let writer = self.writer else { self.publish { self.finishing = false }; return }
-      self.writer = nil
-      let capD = self.recStart == nil ? 0 : self.capDrop - self.capDropBase, capL = self.capLate - self.capLateBase, capB = self.capNoBuf - self.capNoBufBase, pMax = self.pressureMax
-      defer { RecGate.end() }
-      if let pr = self.proRec { self.proRec = nil; pr.finish() }
-      self.applyIdleRate()
-      if let b = self.recBaker, b.failures > 0 { Diag.step("bake-failures", ["n": b.failures, "err": b.lastError]) }
-      self.recBaker = nil
-      if let w = self.frameWarp, w.done + w.failures > 0 || !self.fileNotes.isEmpty {
-        Diag.step("arquivo-troca-lente", ["quadros": w.done, "falhas": w.failures, "erro": w.lastError, "ms_max": String(format: "%.1f", w.worstMs), "trocas": self.fileNotes.joined(separator: " ;; ")])
-      }
-      self.fileLead.reset(on: false); self.fileLast = nil; self.fileUnder = nil; self.fileNotes = []
-      let fx = self.fxBuffer, fxN = self.fxLines
-      self.fxBuffer = ""; self.fxLines = 0; self.fileBlur = false; self.fxLogOn = false; self.lastFileFrame = nil; self.fileXF = nil
-      if let file = writer.fileURL {
-        let owner = self.recOwner; self.recOwner = nil
-        self.publish { self.recording = false; self.finishing = true }
-        writer.finish { ok in
-          Diag.step("stop-file", ["ok": ok])
-          self.publish { self.finishing = false; if ok { self.onSaved?(file, owner) } else { self.recoverableFile = file; self.status = "A gravação terminou com erro — arquivo mantido no aparelho" } }
-        }
-        return
-      }
-      guard let cid = self.recCid else { return }
-      self.recCid = nil
-      if let lw = self.liveWriter { let up = self.liveUplink; self.liveWriter = nil; self.liveUplink = nil; lw.finish { _ in up?.close() } }
-      self.publish { self.onStreamTake?(cid) }
-      let gyro = self.gyro; self.gyro = nil; MotionHub.shared.attach(nil)
-      let duration = self.elapsedMs, dropped = writer.dropped
-      if !fx.isEmpty { CloudStream.shared.side(cid, kind: "fx", data: Data(fx.utf8)); Diag.step("fx-file", ["linhas": fxN]) }
-      if let meta = self.spaceMeta?() {
-        var space = meta; space["camera"] = self.lensName; space["source"] = "ios-native"; space["fov_long_deg"] = self.fieldOfView; space["dropped_frames"] = dropped + capD
-        if let data = try? JSONSerialization.data(withJSONObject: space) { CloudStream.shared.side(cid, kind: "space", data: data) }
-      }
-      self.publish { self.recording = false; self.finishing = true }
+  /// PARAR: a tela responde na hora; o arquivo fecha quando chega o quadro do instante do toque. `now` = sem esperar (app saindo da tela)
+  func stopRecording(now immediate: Bool = false) {
+    let at = clockNow
+    stopLock.lock(); stopCount += 1; stopTapAt = at; stopLock.unlock()
+    publish { self.resumeWant = nil; if self.recording { self.recording = false; self.finishing = true } }
+    dataQueue.async { self.beginStop(at: at, immediate: immediate) }
+  }
+  private func beginStop(at t: Double, immediate: Bool) {   // fila dos quadros
+    guard writer != nil else { publish { if !self.recording, self.mounting == 0 { self.finishing = false } }; return }
+    window.stop(at: t)
+    if immediate { endTake(); return }
+    // prazo: se a câmera parar de mandar quadro, a tomada fecha com o que chegou
+    tailGen += 1; let g = tailGen, lag = lastVideoPTS.map { max(0, clockNow - $0) } ?? 0
+    dataQueue.asyncAfter(deadline: .now() + min(3.5, max(0.4, lag + 1))) {
+      guard self.tailGen == g, self.writer != nil else { return }
+      Diag.step("parar-prazo", ["atraso_s": String(format: "%.2f", lag)])
+      self.endTake()
+    }
+  }
+  /// fecha a tomada: tira os gravadores do ar, grava os acompanhantes e solta quem esperava (tomada nova, troca de câmera)
+  private func endTake() {   // fila dos quadros
+    guard let writer else { return }
+    self.writer = nil; tailGen += 1
+    let no = curTake, began = recStart != nil, tail = window.stopAt.map { max(0, clockNow - $0) } ?? 0
+    let capD = began ? capDrop - capDropBase : 0, capL = began ? capLate - capLateBase : 0, capB = began ? capNoBuf - capNoBufBase : 0, pMax = pressureMax
+    let report = camLog; camLog = nil
+    defer {
+      RecGate.end(); DeviceStatus.shared.setRecording(false)
+      let next = afterTail; afterTail = []; next.forEach { $0() }
+    }
+    if let pr = proRec { proRec = nil; pr.finish() }
+    applyIdleRate()
+    if let b = recBaker, b.failures > 0 { Diag.step("bake-failures", ["n": b.failures, "err": b.lastError]) }
+    recBaker = nil
+    if let w = frameWarp, w.done + w.failures > 0 || !fileNotes.isEmpty {
+      Diag.step("arquivo-troca-lente", ["quadros": w.done, "falhas": w.failures, "erro": w.lastError, "ms_max": String(format: "%.1f", w.worstMs), "trocas": fileNotes.joined(separator: " ;; ")])
+    }
+    fileLead.reset(on: false); fileLast = nil; fileUnder = nil; fileNotes = []
+    let fx = fxBuffer, fxN = fxLines
+    fxBuffer = ""; fxLines = 0; fileBlur = false; fxLogOn = false; lastFileFrame = nil; fileXF = nil
+    publish { if self.takeNo == no { self.recording = false; self.finishing = true } }
+    if let file = writer.fileURL {
+      let owner = recOwner; recOwner = nil
       writer.finish { ok in
-        gyro?.close()
-        if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
-        CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
-        Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "a_buracos": writer.aGapFills, "a_buracos_s": String(format: "%.2f", writer.aGapSec), "status": writer.statusCode])
-        self.publish { self.finishing = false; if !ok { self.status = "A gravação terminou com erro — o que já subiu está salvo na nuvem" } }
+        Diag.step("stop-file", ["ok": ok])
+        self.publish {
+          if self.takeNo == no { self.finishing = false; self.refreshMaster() }
+          if ok { self.onSaved?(file, owner) } else { self.recoverableFile = file; self.notice = "A gravação terminou com erro. O arquivo está guardado no iPhone." }
+        }
+      }
+      return
+    }
+    guard let cid = recCid else { publish { if self.takeNo == no { self.finishing = false } }; return }
+    recCid = nil
+    if let lw = liveWriter { let up = liveUplink; liveWriter = nil; liveUplink = nil; lw.finish { _ in up?.close() } }
+    publish { self.onStreamTake?(cid) }
+    let gyro = self.gyro; self.gyro = nil; MotionHub.shared.attach(nil)
+    let dropped = writer.dropped, shown = elapsedMs
+    // duração de verdade: do 1º ao último quadro, mais o tempo do último na tela
+    let frame = recStart == nil ? 0 : 1 / max(1, selectedProfile.fps)
+    let duration = writer.firstVideoPTS.flatMap { a in writer.lastVideoPTS.map { Int((($0 - a + frame) * 1000).rounded()) } } ?? shown
+    if !fx.isEmpty { CloudStream.shared.side(cid, kind: "fx", data: Data(fx.utf8)); Diag.step("fx-file", ["linhas": fxN]) }
+    if let meta = spaceMeta?() {
+      var space = meta; space["camera"] = lensName; space["source"] = "ios-native"; space["fov_long_deg"] = fieldOfView; space["dropped_frames"] = dropped + capD
+      if let data = try? JSONSerialization.data(withJSONObject: space) { CloudStream.shared.side(cid, kind: "space", data: data) }
+    }
+    writer.finish { ok in
+      gyro?.close(); report?.close()
+      if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
+      CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
+      let audioOver = writer.firstAudioPTS.flatMap { a in writer.lastVideoPTS.map { v in Int((a + Double(writer.aSamples) / 48000 - v - frame) * 1000) } }
+      Diag.step("stop-stream", ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax, "pedacos": writer.segs, "mb": writer.segBytes / 1_000_000, "v": writer.vOK, "a": writer.aOK, "a_fora": writer.aSkip, "a_buracos": writer.aGapFills, "a_buracos_s": String(format: "%.2f", writer.aGapSec), "a_mudo": writer.aMuteFills, "a_convertido": writer.aReformat, "a_repetido": writer.aOverlap, "pre_rolo": writer.aPreRoll, "som_sobra_ms": audioOver ?? 0, "cauda_ms": Int(tail * 1000), "esperas": writer.waits, "status": writer.statusCode])
+      self.publish {
+        if self.takeNo == no { self.finishing = false; self.refreshMaster() }
+        if !ok && writer.segs > 0 { self.notice = "A gravação terminou com erro. O que foi filmado até ali está salvo." }
       }
     }
   }
   func close(_ completion: (@Sendable () -> Void)? = nil) {
-    stopRecording()
-    queue.async {
-      self.wanted = false
+    let gone = UIApplication.shared.applicationState == .background
+    if gone && recording { notice = "A gravação parou em \(live.clock): o app saiu da tela. O que foi filmado está salvo." }
+    stopRecording(now: gone)
+    queue.async { self.wanted = false }
+    whenFree {
+      // abriram a câmera de novo enquanto a última tomada fechava: fica ligada
+      guard !self.wanted else { self.publish { completion?() }; return }
       self.telemetry?.cancel(); self.telemetry = nil
       if self.session.isRunning { self.session.stopRunning() }
       self.publish { self.ready = false; completion?() }
@@ -1772,30 +1818,34 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) { renderer.pushFast(pb, pts: t) }
       return
     }
-    if output === audioOut {
+    if output === audioOut {   // fila do som
       meter(sampleBuffer)
       let clean = masterOn ? nil : noise.process(sampleBuffer)   // modo mestre: áudio cru (0.13.8); senão roda sempre
-      if !stopping { proRec?.appendAudio(clean ?? sampleBuffer); writer?.appendAudio(clean ?? sampleBuffer); liveWriter?.appendAudio(clean ?? sampleBuffer) }
+      let own = SegmentWriter.copyAudio(clean ?? sampleBuffer)   // cópia própria: nunca segura a memória da câmera
+      let end = CMSampleBufferGetPresentationTimeStamp(own).seconds + Double(CMSampleBufferGetNumSamples(own)) / (SegmentWriter.sampleRate(own) ?? 48000)
+      stopLock.lock(); heard = (end, CACurrentMediaTime()); stopLock.unlock()
+      dataQueue.async { self.takeAudio(own) }
       return
     }
     let pixel = CMSampleBufferGetImageBuffer(sampleBuffer)
     let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-    let prevVideoPTS = lastVideoPTS; lastVideoPTS = pts.seconds
-    let halt = stopping
+    let prevVideoPTS = lastVideoPTS; lastVideoPTS = pts.seconds; frameAt = CACurrentMediaTime()
+    let inTake = writer != nil && window.takesVideo(pts.seconds)   // depois do PARAR ainda entram os quadros de ANTES do toque
     // estava a 30 qps parada (aparelho quente): o arquivo só começa com os quadros já na cadência do formato
     var cadenceWait = false
-    if let writer, !halt, !writer.started, let want = recCadence {
+    if let writer, inTake, !writer.started, let want = recCadence {
       if pts.seconds - (prevVideoPTS ?? 0) > 1.5 / want && CACurrentMediaTime() < recCadenceUntil { cadenceWait = true } else { recCadence = nil }
     }
     // 0.13.5 — GRAVAÇÃO BLINDADA: sem conversão no iPhone, o mestre ProRes e o arquivo recebem o quadro ANTES de qualquer
     // conta da tela (troca de lente, medidas). A tela pode pular quadro; o arquivo não.
-    let early = recBaker == nil && writer != nil && !halt && !cadenceWait
-    let toFile = writer != nil && !halt && !cadenceWait ? fileFrame(sampleBuffer) : sampleBuffer
+    let early = recBaker == nil && inTake && !cadenceWait
+    let toFile = inTake && !cadenceWait ? fileFrame(sampleBuffer) : sampleBuffer
     if early, let writer { proRec?.appendVideo(toFile); writer.appendVideo(toFile) }
     if metaScoutStab > 0 && !early { scoutMeta(sampleBuffer, fast: false) }
     // 0.13.8: gravando com a tela sem atraso e sem conversão, o quadro 4K não serve à tela — não segura buffer nem faz conta
     if let pixel, !(early && renderer.lightPreview) { renderer.push(pixel, pts: pts.seconds) }
-    guard let writer, !halt, !cadenceWait else { return }
+    if writer != nil, !inTake, window.isOver(videoPTS: pts.seconds, now: clockNow) { endTake() }   // chegou o quadro do toque: fecha
+    guard let writer, inTake, !cadenceWait else { return }
     // desfoque de movimento (0.8.9): Live = no shader do arquivo; Render = linha no arquivo de efeitos (a VPS aplica)
     var blur = BlurParams.none, stages = (1, 1)
     if fileBlur || fxLogOn, let pixel {
@@ -1825,6 +1875,12 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       writer.appendVideo(baked ?? toFile)
     }
     if let lw = liveWriter, pts.seconds - liveLastPTS >= 1.0 / 30 - 0.004 { liveLastPTS = pts.seconds; lw.appendVideo(baked ?? toFile) }   // live: 30 qps
+    if let f = writer.failed {
+      Diag.step("writer-error", ["err": f, "s": elapsedMs / 1000])
+      breakTake("o gravador do iPhone falhou (\(f))", resume: true); return
+    }
+    // relógio do 1º quadro e do 1º som já na ficha da tomada: se o app cair, o servidor ainda sincroniza certo
+    if !marked, let cid = recCid, let v = writer.firstVideoPTS, let a = writer.firstAudioPTS { marked = true; CloudStream.shared.mark(cid, a0: a, v0: v) }
     if recStart == nil, writer.started { recStart = pts; gyro?.begin(at: pts.seconds); capDropBase = capDrop; capLateBase = capLate; capNoBufBase = capNoBuf }
     if fxLogOn, blur.active, let s = recStart { fxBuffer += MotionBlur.line(t: (pts - s).seconds, blur, stages: stages); fxLines += 1 }
     // gravador sem soltar pedaço nenhum (0.9.0): diagnóstico e, se o áudio não entra, fecha a faixa de áudio pro vídeo seguir
@@ -1858,15 +1914,14 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     if now - lastPublish > 0.25 {
       lastPublish = now
       let cd = recStart == nil ? 0 : capDrop - capDropBase
-      let e = Double(elapsedMs) / 1000, d = writer.dropped + cd, failed = writer.failed
-      publish { self.elapsed = e; self.droppedFrames = d; if let failed { self.status = "Gravador: \(failed)" } }
+      let e = Double(elapsedMs) / 1000, d = writer.dropped + cd, no = curTake
+      if window.stopAt == nil { publish { if self.takeNo == no { self.live.tick(e, d) } } }   // parando: o tempo na tela fica no do toque
       // 0.13.5: quadro caindo = diag NA HORA (com calor e pressão), no máximo 1 a cada 5 s
       if d > capDiagN && now - capDiagAt > 5 {
         capDiagAt = now; capDiagN = d
         Diag.step("quadros-caindo", ["s": String(format: "%.1f", e), "camera": cd, "atrasado": capLate - capLateBase, "sem_buffer": capNoBuf - capNoBufBase, "gravador": writer.dropped,
           "calor": Self.thermalName(), "pressao": pressureLevel, "tela_crua": renderer.rawScreen, "conversao": recBaker != nil, "prores": proRec != nil])
       }
-      if let failed { Diag.step("writer-error", ["err": failed]); stopRecording() }
     }
   }
   // 0.13.5: quadro que a câmera jogou fora antes de chegar (só o do arquivo conta; a saída rápida da tela pode pular)
@@ -1875,9 +1930,12 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     let why = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason, attachmentModeOut: nil) as? String ?? ""
     capDrop += 1
     if why == (kCMSampleBufferDroppedFrameReason_FrameWasLate as String) { capLate += 1 }
-    else if why == (kCMSampleBufferDroppedFrameReason_OutOfBuffers as String) { capNoBuf += 1 }
+    else if why == (kCMSampleBufferDroppedFrameReason_OutOfBuffers as String) {
+      capNoBuf += 1
+      // câmera sem buffer = memória no fim. O mestre ProRes sai pra o arquivo principal não perder mais nenhum quadro
+      if writer != nil, recStart != nil, let pr = proRec, pr.running, capNoBuf - capNoBufBase >= 3 || (memWarn.last.map { CACurrentMediaTime() - $0 < 20 } ?? false) { dropMaster("o iPhone ficou sem memória") }
+    }
   }
-  private var stopping: Bool { stopLock.lock(); defer { stopLock.unlock() }; return stopRequested }
 
   // ---- medidor: lê as amostras REAIS do microfone (as mesmas que vão pro arquivo), pico por canal
   private func meter(_ sample: CMSampleBuffer) {
@@ -1892,21 +1950,25 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     let abl = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
     var block: CMBlockBuffer?
     guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, bufferListSizeNeededOut: nil, bufferListOut: abl, bufferListSize: sizeNeeded, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &block) == noErr else { return }
-    var peaks = [Float](repeating: 0, count: channels)
+    var peaks = [Float](repeating: 0, count: channels), sum = 0.0, count = 0
     for (bi, buf) in UnsafeMutableAudioBufferListPointer(abl).enumerated() {
       guard let data = buf.mData else { continue }
       let chInBuf = nonInterleaved ? 1 : max(1, Int(buf.mNumberChannels))
       if isFloat && bits == 32 {
         let n = Int(buf.mDataByteSize) / 4, p = data.bindMemory(to: Float.self, capacity: n)
-        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf; if c < channels { peaks[c] = max(peaks[c], abs(p[i])) } }
+        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf; if c < channels { peaks[c] = max(peaks[c], abs(p[i])) }; sum += Double(p[i] * p[i]) }
+        count += n
       } else if bits == 16 {
         let n = Int(buf.mDataByteSize) / 2, p = data.bindMemory(to: Int16.self, capacity: n)
-        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf; if c < channels { peaks[c] = max(peaks[c], Float(abs(Int(p[i]))) / 32768) } }
+        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf, v = Float(p[i]) / 32768; if c < channels { peaks[c] = max(peaks[c], abs(v)) }; sum += Double(v * v) }
+        count += n
       } else if bits == 32 {
         let n = Int(buf.mDataByteSize) / 4, p = data.bindMemory(to: Int32.self, capacity: n)
-        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf; if c < channels { peaks[c] = max(peaks[c], Float(abs(Double(p[i]))) / 2147483648) } }
+        for i in 0..<n { let c = nonInterleaved ? bi : i % chInBuf, v = Float(Double(p[i]) / 2147483648); if c < channels { peaks[c] = max(peaks[c], abs(v)) }; sum += Double(v * v) }
+        count += n
       }
     }
+    meterModel.feed(sum: sum, count: count, peak: peaks.max() ?? 0)
     if meterAcc.count != channels { meterAcc = [Float](repeating: 0, count: channels); holdValues = [Float](repeating: -80, count: channels); holdAt = [Double](repeating: 0, count: channels) }
     for c in 0..<channels { meterAcc[c] = max(meterAcc[c], peaks[c]) }
     let now = CACurrentMediaTime()
@@ -1917,7 +1979,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     for c in 0..<channels where db[c] >= holdValues[c] || now - holdAt[c] > 1.5 { holdValues[c] = db[c]; holdAt[c] = now }
     meterAcc = [Float](repeating: 0, count: channels)
     let hold = holdValues, clip = now - clipAt < 1.5
-    publish { self.audioLevels = db; self.audioPeakHold = hold; self.audioClip = clip }
+    publish { self.meterModel.show(db, hold, clip) }
   }
 
   // Capturas antigas (.mov da versão anterior / modo AR) continuam pela fila de arquivos.
