@@ -201,7 +201,10 @@ func quit(_ c: CloudStream) { c.cookieProvider = { nil }; c.hush() }   // "o app
     }),
     ("14 proxy que corta envio demorado", { root in
       CloudStream.smallPart = 100_000; await ctl("_ctl", ["corta": 250_000]); let c = phone(root), (cid, d) = record(c, 6, kb: 700)
-      check(await done(c, cid, 30), "terminou em partes"); await same(cid, d, "em partes"); CloudStream.smallPart = 1 << 20
+      check(await done(c, cid, 30), "terminou em partes"); await same(cid, d, "em partes")
+      let n = await server(cid)?["partes"] as? Int ?? 0; check(n >= 40 && n < 60, "sem repetir o que já tinha chegado (\(n) partes pra 43)")
+      await ctl("_zera"); await ctl("_ctl", ["corta": 250_000, "falha": 0.2]); let (b, e) = record(c, 4, kb: 700)
+      check(await done(c, b, 30), "mesmo com 20% das partes falhando"); await same(b, e, "partes + rede ruim"); CloudStream.smallPart = 1 << 20
     }),
     ("15 buraco no meio (arquivo sumiu do iPhone)", { root in
       await ctl("_ctl", ["fora": true]); let c = phone(root), cid = c.begin(owner: "eu", title: "Tomada", body: settings); var d = Data()

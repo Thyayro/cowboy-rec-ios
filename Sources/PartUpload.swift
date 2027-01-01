@@ -1,7 +1,7 @@
 import Foundation
 
 /// PEDAÇO GRANDE EM PARTES (0.16.0). O proxy da VPS derruba todo pedido que passa de 60 s. Medido no registro dele em 01/01: um único
-/// pedaço do mestre ProRes (~190 MB) levou 49 min e 22 tentativas pra subir, cada uma começando do zero (4G, bateria e calor jogados fora).
+/// pedaço do mestre ProRes (~190 MB) foi cortado 7 vezes aos 60 s, sempre recomeçando do zero, e só entrou 49 min depois.
 /// Em partes, o que chegou fica guardado lá e só o que faltou vai de novo; cada parte e o pedaço inteiro têm impressão digital conferida.
 enum PartUpload {
   static let size = 4 << 20

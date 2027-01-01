@@ -20,6 +20,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
   private(set) var vOK = 0, aOK = 0, aSkip = 0, segs = 0, segBytes = 0
   // 0.13.0 (pedaços do ProRes): amostras de áudio que entraram e horários do 1º/último quadro — a emenda no PC usa isso
   private(set) var aSamples = 0, firstVideoPTS: Double?, lastVideoPTS: Double?, firstAudioPTS: Double?
+  private var frameStep = 0.0                     // quanto dura um quadro (o último intervalo)
   private(set) var aGapFills = 0, aGapSec = 0.0   // 0.14.3: buracos do microfone preenchidos com silêncio
   private(set) var segSeconds = 0.0               // 0.16.0: duração do pedaço que acabou de sair (a reprodução no iPhone usa)
   // 0.16.0: até onde o som JÁ GRAVADO vai, contando amostra por amostra. O AAC emenda o que recebe sem olhar o horário; comparar
@@ -107,7 +108,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
     if ready(video) {
       var appended = false
       if let ex = CowboyObjC.catching({ appended = self.video.append(sample) }) { error = ex; return }
-      if appended { vOK += 1; if firstVideoPTS == nil { firstVideoPTS = pts.seconds }; lastVideoPTS = pts.seconds } else { dropped += 1 }
+      if appended { vOK += 1; if firstVideoPTS == nil { firstVideoPTS = pts.seconds } else if let l = lastVideoPTS { frameStep = min(0.1, max(0, pts.seconds - l)) }; lastVideoPTS = pts.seconds } else { dropped += 1 }
     } else { dropped += 1 }
   }
   // 0.16.0 — codificador ocupado: espera curta (até 12 ms por quadro e 0,25 s por segundo de vídeo) antes de desistir do quadro.
@@ -176,16 +177,22 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
     guard error == nil, !audioDone, let start, let audio, writer.status == .writing else { return }
     while let s = pendingAudio.first {
       let pts = CMSampleBufferGetPresentationTimeStamp(s)
-      if pts < start { pendingAudio.removeFirst(); continue }
+      if pts < start {
+        // 0.16.0: o bloco que atravessa o 1º quadro entra CORTADO na amostra dele. Jogado fora inteiro, o arquivo começava o som até 21 ms
+        // adiantado (o gravador encosta a 1ª amostra no começo da imagem) e ficava assim a tomada toda.
+        pendingAudio.removeFirst()
+        if audioEnd == nil, audioBefore == nil, let rest = Self.cut(s, from: start) { pendingAudio.insert(rest, at: 0) }
+        continue
+      }
       guard audio.isReadyForMoreMediaData else { return }
       // 0.14.3 (10/12): BURACO NO MICROFONE vira SILÊNCIO. Na contemplação de 09/12 o iPhone apertou de memória aos 72 s e o microfone
       // perdeu 1,40 s; o AAC deste gravador emendou o som sem o vão e tudo depois ficou 1,40 s ADIANTADO (o ProRes, que grava pelo
       // horário, deixou o vão e ficou certo). Agora o vão é preenchido com silêncio no horário certo, em blocos de até 0,5 s.
       let sr = Self.sampleRate(s) ?? 48000
       if audioEnd == nil, let b = audioBefore?.audioEnd { audioEnd = b < start ? start : b }
-      if let end = audioEnd, let f = CMSampleBufferGetFormatDescription(s) {
-        let gap = CMTimeSubtract(pts, end).seconds
-        if gap > Self.audioSlack {
+      if let f = CMSampleBufferGetFormatDescription(s) {
+        let first = audioEnd == nil, gap = CMTimeSubtract(pts, audioEnd ?? start).seconds
+        if gap > (first ? 1 / sr : Self.audioSlack) {   // 1ª amostra: qualquer vão vira silêncio, pra começar junto com a imagem
           guard fillSilence(Int((gap * sr).rounded()), rate: sr, format: f) else { return }
           aGapFills += 1
         } else if gap < -Self.audioSlack {   // som repetido (rota trocada) ou que já virou silêncio: entra uma vez só
@@ -201,6 +208,22 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
         audioEnd = CMTimeAdd(audioEnd ?? pts, CMTime(value: CMTimeValue(n), timescale: CMTimeScale(sr)))
       } else { aSkip += 1 }
     }
+  }
+  /// o resto do bloco a partir de `t` (nil = acaba antes)
+  private static func cut(_ s: CMSampleBuffer, from t: CMTime) -> CMSampleBuffer? {
+    guard let sr = sampleRate(s) else { return nil }
+    let n = CMSampleBufferGetNumSamples(s), skip = Int((CMTimeSubtract(t, CMSampleBufferGetPresentationTimeStamp(s)).seconds * sr).rounded())
+    guard skip > 0, skip < n else { return nil }
+    var out: CMSampleBuffer?
+    guard CMSampleBufferCopySampleBufferForRange(allocator: kCFAllocatorDefault, sampleBuffer: s, sampleRange: CFRange(location: skip, length: n - skip), sampleBufferOut: &out) == noErr, let out else { return nil }
+    // o horário do resto pode cair uma fração de amostra antes do quadro: encosta nele (senão seria descartado)
+    if CMSampleBufferGetPresentationTimeStamp(out) < t { CMSampleBufferSetOutputPresentationTimeStamp(out, newValue: t); return retimed(out, t) }
+    return out
+  }
+  private static func retimed(_ s: CMSampleBuffer, _ t: CMTime) -> CMSampleBuffer? {
+    guard let f = CMSampleBufferGetFormatDescription(s), let b = CMSampleBufferGetDataBuffer(s) else { return nil }
+    var out: CMSampleBuffer?
+    return CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: b, formatDescription: f, sampleCount: CMSampleBufferGetNumSamples(s), presentationTimeStamp: t, packetDescriptions: nil, sampleBufferOut: &out) == noErr ? out : nil
   }
   /// `frames` amostras de silêncio a partir de onde o som parou. false = a entrada encheu (continua daí na próxima chamada)
   private func fillSilence(_ frames: Int, rate sr: Double, format f: CMFormatDescription) -> Bool {
@@ -273,7 +296,8 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
     pendingAudio.append(sample); if pendingAudio.count > 1 { trimQueue(Self.maxQueuedSeconds) }
     drainAudio()
   }
-  /// `fillTo`: fim do pedaço do mestre — sem som até ali, completa com silêncio (a emenda no PC conta amostra por amostra)
+  /// `fillTo`: fim do pedaço do mestre — sem som até ali, completa com silêncio (a emenda no PC conta amostra por amostra). Sem ele: até o
+  /// fim do último quadro (microfone que morreu no meio deixava o som acabar antes da imagem)
   func finish(fillTo: Double? = nil, _ done: @escaping @Sendable (Bool) -> Void) {
     guard start != nil, writer.status == .writing else { if writer.status == .writing || writer.status == .unknown { _ = CowboyObjC.catching { self.writer.cancelWriting() } }; done(false); return }
     drainAudio()
@@ -281,7 +305,7 @@ final class SegmentWriter: NSObject, AVAssetWriterDelegate, @unchecked Sendable 
     var tries = 0
     while !pendingAudio.isEmpty, tries < 75, error == nil, writer.status == .writing { usleep(2000); drainAudio(); tries += 1 }
     aSkip += pendingAudio.count; pendingAudio.removeAll()
-    if let fillTo { let t = CMTime(seconds: fillTo, preferredTimescale: 1_000_000_000); tries = 0; while !coverMute(until: t, exact: true), tries < 50 { usleep(2000); tries += 1 } }
+    if let fillTo = fillTo ?? lastVideoPTS.map({ $0 + frameStep }) { let t = CMTime(seconds: fillTo, preferredTimescale: 1_000_000_000); tries = 0; while !coverMute(until: t, exact: true), tries < 50 { usleep(2000); tries += 1 } }
     audioBefore = nil
     let w = writer
     let ex = CowboyObjC.catching {

@@ -63,13 +63,14 @@ func film(_ c: Shot, pace: Double = 2.5) -> Result {
   }
   func end(_ w: SegmentWriter, _ t: Double?) { wait.enter(); w.finish(fillTo: t) { _ in wait.leave() } }
   var iv = 0, t = zero, ia = 0, changed = false
-  let t0 = Date()
+  var t0 = Date()
   while !over {
     let rate = changed ? 44100.0 : 48000.0, n = 1024
     let tv = zero + Double(iv) / fps, arriveV = tv + c.late, arriveA = t + Double(n) / rate
     let now = min(arriveV, arriveA), d = (now - zero) / pace - Date().timeIntervalSince(t0); if d > 0 { Thread.sleep(forTimeInterval: d) }
     if !mounted, now >= rec + 0.12 {   // o gravador fica pronto pouco depois do toque
-      cur = make(0); cur!.preload(ring.snapshot()); mounted = true
+      let h = Date(); cur = make(0); _ = cur!.prestart(); cur!.preload(ring.snapshot()); mounted = true
+      t0 += Date().timeIntervalSince(h)   // no iPhone isto roda fora da fila dos quadros; aqui o relógio espera
     }
     if now >= stop, window.stopAt == nil { window.stop(at: stop) }
     if arriveA <= arriveV {
@@ -163,9 +164,11 @@ func master(_ name: String, _ c: Shot) async {
     var big = Data(count: 9_000_000); big.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, 9_000_000) }
     let u = FileManager.default.temporaryDirectory.appendingPathComponent("h-\(UUID().uuidString)"); try! big.write(to: u)
     check(FileHash.sha256(u) == FileHash.sha256(big) && FileHash.sha256(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "impressão digital: arquivo = memória = valor conhecido")
+    _ = film(Shot(seconds: 0.5))   // liga o codificador do Mac virtual (a 1ª vez demora 1 s, coisa que o iPhone não tem)
     // tomadas
     await stream("estabilização Extrema (quadro 1,54 s atrasado)", Shot())
-    await stream("sem estabilização (quadro na hora)", Shot(late: 0.05, seconds: 3))
+    await stream("sem estabilização (quadro na hora)", Shot(late: 0.05, seconds: 3), maxMs: 1)
+    await stream("1º quadro no meio de um bloco de som", Shot(late: 1.537, seconds: 2), maxMs: 1)
     await stream("tomada de 1 segundo", Shot(seconds: 1))
     await stream("blocos do microfone perdidos pelo caminho", Shot(lose: true))
     await stream("microfone fora do ar por 1,5 s no meio", Shot(seconds: 5, deaf: 1.6...3.1))

@@ -129,6 +129,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         del t['data'][t['cortes'].pop():]; t['next'] -= 1
                     return self.sai(200, {'ok': True, 'status': 'incomplete', 'chunks': t['next'], 'bytes': len(t['data'])})
                 if t['next'] < d['chunks']:
+                    t['espera'] = d              # o de verdade também: fecha sozinho quando o último pedaço chegar
                     return self.sai(200, {'ok': True, 'status': 'aguardando', 'chunks': t['next'], 'expected': d['chunks']})
                 if d.get('bytes') is not None and d['bytes'] != len(t['data']):
                     return self.sai(200, {'ok': True, 'status': 'incomplete', 'chunks': t['next'], 'bytes': len(t['data'])})
@@ -174,6 +175,10 @@ class H(http.server.BaseHTTPRequestHandler):
             b = t['held'].pop(t['next'], None)
             if b is None:
                 break
+        e = t.get('espera')
+        if e and t['next'] >= e['chunks'] and e.get('bytes') in (None, len(t['data'])):
+            t['status'] = 'done'
+            fim = {**fim, 'fechada': True, 'status': 'done'}
         return self.sai(200, {'ok': True, 'next': t['next'], 'bytes': len(t['data']), **fim})
 
 

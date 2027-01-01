@@ -1751,16 +1751,17 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
       var space = meta; space["camera"] = lensName; space["source"] = "ios-native"; space["fov_long_deg"] = fieldOfView; space["dropped_frames"] = dropped + capD
       if let data = try? JSONSerialization.data(withJSONObject: space) { CloudStream.shared.side(cid, kind: "space", data: data) }
     }
-    writer.finish { ok in
+    let closed: @Sendable (Bool) -> Void = { ok in
       gyro?.close(); report?.close()
       if (gyro?.lines ?? 0) == 0 { try? FileManager.default.removeItem(at: CloudStream.shared.sideFile(cid, kind: "gcsv")) }
       CloudStream.shared.close(cid, durationMs: duration, a0: writer.firstAudioPTS, v0: writer.firstVideoPTS)
-      let audioOver = writer.firstAudioPTS.flatMap { a in writer.lastVideoPTS.map { v in Int((a + Double(writer.aSamples) / 48000 - v - frame) * 1000) } }
+      var audioOver = 0
+      if let a = writer.firstAudioPTS, let v = writer.lastVideoPTS { let end: Double = a + Double(writer.aSamples) / 48000; audioOver = Int((end - v - frame) * 1000) }
       // em partes: um dicionário só, deste tamanho, o compilador não resolve
       var d: [String: Any] = ["ok": ok, "ms": duration, "dropped": dropped, "camera_drop": capD, "cam_atrasado": capL, "cam_sem_buffer": capB, "pressao_max": pMax]
       d["pedacos"] = writer.segs; d["mb"] = writer.segBytes / 1_000_000; d["v"] = writer.vOK; d["a"] = writer.aOK; d["a_fora"] = writer.aSkip
       d["a_buracos"] = writer.aGapFills; d["a_buracos_s"] = String(format: "%.2f", writer.aGapSec); d["a_mudo"] = writer.aMuteFills
-      d["a_convertido"] = writer.aReformat; d["a_repetido"] = writer.aOverlap; d["pre_rolo"] = writer.aPreRoll; d["som_sobra_ms"] = audioOver ?? 0
+      d["a_convertido"] = writer.aReformat; d["a_repetido"] = writer.aOverlap; d["pre_rolo"] = writer.aPreRoll; d["som_sobra_ms"] = audioOver
       d["cauda_ms"] = Int(tail * 1000); d["esperas"] = writer.waits; d["status"] = writer.statusCode
       Diag.step("stop-stream", d)
       self.publish {
@@ -1768,6 +1769,7 @@ final class NativeCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if !ok && writer.segs > 0 { self.notice = "A gravação terminou com erro. O que foi filmado até ali está salvo." }
       }
     }
+    writer.finish(closed)
   }
   func close(_ completion: (@Sendable () -> Void)? = nil) {
     let gone = UIApplication.shared.applicationState == .background
